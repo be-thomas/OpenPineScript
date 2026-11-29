@@ -3,7 +3,7 @@
 # OpenPineScript
 
 **The free, open-source Pine Script engine: run TradingView Pine Script v1–v6 locally, verified against TradingView.**<br>
-No TradingView account, no cloud, no execution quota. GPL-3.0.
+No TradingView account, no cloud, no execution quota. GPL-3.0. No install needed: run your scripts in the browser in [Zeal Terminal](https://zealterminal.com), built on this engine.
 
 [![GitHub release](https://img.shields.io/github/v/release/be-thomas/OpenPineScript?style=flat-square)](https://github.com/be-thomas/OpenPineScript/releases)
 [![npm](https://img.shields.io/npm/v/openpinescript?style=flat-square)](https://www.npmjs.com/package/openpinescript)
