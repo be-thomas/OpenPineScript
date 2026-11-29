@@ -22,19 +22,20 @@
  * imports the bundle options from the build script rather than restating them,
  * so the configuration under test is the configuration that ships.
  */
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as esbuild from "esbuild";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 // @ts-expect-error — plain .mjs, shared with scripts/common/build-dist.mjs
 import { BUNDLE_OPTIONS } from "../../scripts/common/bundle-options.mjs";
 
 let api: any;
+let bundleDir: string | undefined;
 
 beforeAll(async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ops-bundle-"));
-  const outfile = path.join(dir, "index.mjs");
+  // Keep the bundle next to its external npm dependencies.
+  bundleDir = fs.mkdtempSync(path.resolve("node_modules", ".ops-bundle-"));
+  const outfile = path.join(bundleDir, "index.mjs");
   await esbuild.build({
     ...BUNDLE_OPTIONS,
     format: "esm",
@@ -42,8 +43,13 @@ beforeAll(async () => {
     sourcemap: false,
     outfile,
   });
-  api = await import(/* @vite-ignore */ outfile);
+  const specifier = path.relative(__dirname, outfile).split(path.sep).join("/");
+  api = await import(/* @vite-ignore */ specifier);
 }, 120_000);
+
+afterAll(() => {
+  if (bundleDir) fs.rmSync(bundleDir, { recursive: true, force: true });
+});
 
 describe("the published bundle", () => {
   it("keeps class names, which the emitters dispatch on", () => {

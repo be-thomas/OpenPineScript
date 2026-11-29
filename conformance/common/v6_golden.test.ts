@@ -186,7 +186,7 @@ describe("v6 probes", () => {
 
     describe(name, () => {
       it("is v6", () => {
-        expect(source.startsWith("//@version=6\n")).toBe(true);
+        expect(source).toMatch(/^\/\/@version=6\r?\n/);
       });
 
       if (KNOWN_GAPS[file]) {

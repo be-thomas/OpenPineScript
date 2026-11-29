@@ -28,6 +28,7 @@ import { join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const GRAMMAR = join(ROOT, "grammar");
+const ANTLR_CLI = join(ROOT, "node_modules", "antlr-ng", "dist", "cli", "runner.js");
 
 const versions = process.argv.slice(2).length
   ? process.argv.slice(2)
@@ -44,8 +45,8 @@ try {
     const n = v.slice(1);
     const out = join(ROOT, "parser", v, "generated");
     execFileSync(
-      "npx",
-      ["antlr-ng", "-Dlanguage=TypeScript", "-o", out, "-l", "false", "-v", "true",
+      process.execPath,
+      [ANTLR_CLI, "-Dlanguage=TypeScript", "-o", out, "-l", "false", "-v", "true",
        "--lib", stage, join(stage, `PineV${n}Lexer.g4`), join(stage, `PineV${n}Parser.g4`)],
       { stdio: "inherit", cwd: ROOT },
     );
