@@ -25,7 +25,10 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as esbuild from "esbuild";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
+import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 // @ts-expect-error — plain .mjs, shared with scripts/common/build-dist.mjs
 import { BUNDLE_OPTIONS } from "../../scripts/common/bundle-options.mjs";
 
@@ -33,8 +36,13 @@ let api: any;
 let bundleDir: string | undefined;
 
 beforeAll(async () => {
-  // Keep the bundle next to its external npm dependencies.
-  bundleDir = fs.mkdtempSync(path.resolve("node_modules", ".ops-bundle-"));
+  bundleDir = fs.mkdtempSync(path.join(os.tmpdir(), "ops-bundle-"));
+  // The bundle keeps antlr4ng external, as the published one does. Link the
+  // installed copy beside it so Node resolves `import "antlr4ng"` from the
+  // temporary folder. "junction" needs no admin rights on Windows; other
+  // platforms ignore the type and make a plain symlink.
+  fs.mkdirSync(path.join(bundleDir, "node_modules"));
+  fs.symlinkSync(packageRoot("antlr4ng"), path.join(bundleDir, "node_modules", "antlr4ng"), "junction");
   const outfile = path.join(bundleDir, "index.mjs");
   await esbuild.build({
     ...BUNDLE_OPTIONS,
@@ -43,9 +51,25 @@ beforeAll(async () => {
     sourcemap: false,
     outfile,
   });
-  const specifier = path.relative(__dirname, outfile).split(path.sep).join("/");
-  api = await import(/* @vite-ignore */ specifier);
+  // A file URL, because Node rejects a bare `C:\...` path as an import.
+  api = await import(/* @vite-ignore */ pathToFileURL(outfile).href);
 }, 120_000);
+
+/** The folder holding `name`'s package.json, wherever npm installed it. */
+function packageRoot(name: string): string {
+  let dir = path.dirname(createRequire(__filename).resolve(name));
+  while (!isPackage(dir, name)) {
+    const parent = path.dirname(dir);
+    if (parent === dir) throw new Error(`could not find ${name}'s package.json`);
+    dir = parent;
+  }
+  return dir;
+}
+
+function isPackage(dir: string, name: string): boolean {
+  const pkg = path.join(dir, "package.json");
+  return fs.existsSync(pkg) && JSON.parse(fs.readFileSync(pkg, "utf8")).name === name;
+}
 
 afterAll(() => {
   if (bundleDir) fs.rmSync(bundleDir, { recursive: true, force: true });
