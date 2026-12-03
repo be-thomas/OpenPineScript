@@ -14,7 +14,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { compileScript } from "../../transpiler/common";
 
 const ROOTS = ["conformance", "docs", "examples", "tests"];
@@ -60,7 +60,7 @@ describe("the v5 corpus under v6", () => {
   });
 
   for (const f of files) {
-    const reason = KNOWN_INCOMPATIBLE[f];
+    const reason = KNOWN_INCOMPATIBLE[f.split(sep).join("/")];
     it(reason ? `${f} is rejected for its documented reason` : f, () => {
       const src = readFileSync(f, "utf8");
       // Only scripts v5 accepts say anything about v6. A script the engine

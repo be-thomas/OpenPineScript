@@ -25,7 +25,7 @@ const present = existsSync(CSV);
 
 /** Pine Logs export: `Date,Message`, the message double-quoted with `""` escapes when it needs them. */
 function messages(csv: string): string[] {
-  return csv.split("\n").slice(1).filter(Boolean).map(line => {
+  return csv.split(/\r?\n/).slice(1).filter(Boolean).map(line => {
     const m = line.slice(line.indexOf(",") + 1);
     return m.startsWith('"') ? m.slice(1, -1).replace(/""/g, '"') : m;
   });

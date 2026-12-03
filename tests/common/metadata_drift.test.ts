@@ -9,13 +9,16 @@
  */
 import { describe, it, expect } from "vitest";
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
+
+const tsNode = createRequire(import.meta.url).resolve("ts-node/dist/bin.js");
 
 describe("stdlib metadata", () => {
   it("is up to date with the stdlib sources", () => {
     let out = "";
     let failed = false;
     try {
-      out = execFileSync("npx", ["ts-node", "scripts/common/generate-metadata.ts", "--check"], {
+      out = execFileSync(process.execPath, [tsNode, "scripts/common/generate-metadata.ts", "--check"], {
         encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
       });
     } catch (e: any) {
