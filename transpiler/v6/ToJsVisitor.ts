@@ -712,7 +712,17 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
     // fixnan()] are removed, so bool arguments fail to compile."
     if (callee === "na" || callee === "nz" || callee === "fixnan") {
       const first = this.posArgs(ctx)[0] ?? kw.find(a => a.name === "source" || a.name === "x")?.value;
-      if (first && isStaticallyBool(first, this.scopes.booleans)) {
+      // `scopes.booleans` is script-wide, so a `bool a` declared in some block must
+      // not make a function's own `float a` parameter a bool.
+      const param = first && this.parameterTypes.length
+        ? this.parameterTypes[this.parameterTypes.length - 1].get(first.getText())
+        : undefined;
+      // A typed `bool a` parameter is refused (TradingView, 2026-12-05); an untyped
+      // one is not, since its type is only known at the call. The type text has no
+      // spaces: `series bool` reads "seriesbool".
+      const typedBool = typeof param === "string" && /^(?:series|simple|const|input)?bool$/.test(param);
+      const isBool = typedBool || (param === undefined && first && isStaticallyBool(first, this.scopes.booleans));
+      if (isBool) {
         throw this.err(
           ctx,
           `'${callee}()' does not accept a 'bool' in Pine Script v6 — a bool can no ` +

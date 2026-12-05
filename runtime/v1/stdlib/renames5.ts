@@ -195,6 +195,9 @@ export const V5_ONLY_NAMES: readonly string[] = [
     // v5 built-ins this engine lacked until v6 needed them; their behaviour
     // is pinned against TradingView by conformance/common/v5_gaps_golden.test.ts.
     "array.sort_indices", "array.binary_search_leftmost", "array.binary_search_rightmost",
+    // Probed on TradingView at v5 and v6 only; v4 is unprobed, so it stays refused
+    // (array.percentrank: v4 is a TradingView compile error too).
+    "array.some", "array.every", "array.abs", "array.percentrank",
 
     // `text` is a v4 namespace for its five alignments; wrapping is a property
     // of a BOX's text, which arrived with box text in June 2022.

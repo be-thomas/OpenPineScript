@@ -105,6 +105,28 @@ export interface CompileResult {
 }
 
 /**
+ * `float f(float a) => …`: TradingView refuses a function declared with a return
+ * type at v4, v5 and v6 (v5/v6 "'float' is not a valid method keyword", v4
+ * "Missing '=' at '('"; probes rt_v4/v5/v6, 2026-12-03). The parsers either fail
+ * with an unrelated message or read `float` as a call, so it is caught here.
+ */
+const NOT_A_RETURN_TYPE = new Set([
+  "method", "export", "if", "for", "while", "switch", "var", "varip", "type", "enum",
+  "import", "return", "else", "and", "or", "not", "to", "by", "in",
+]);
+function refuseReturnType(source: string, version: number): void {
+  const lines = source.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^(\s*)([A-Za-z_][\w.]*(?:<[^>()]*>)?(?:\[\])?)\s+([A-Za-z_]\w*)\s*\(.*\)\s*=>/.exec(lines[i]);
+    if (!m || NOT_A_RETURN_TYPE.has(m[2])) continue;
+    throw new Error(
+      `Pine Script v${version} Error at @L${i + 1}:C${m[1].length}: A function can't declare a ` +
+      `return type: remove '${m[2]}' before '${m[3]}'.`,
+    );
+  }
+}
+
+/**
  * Transpiles Pine Script and reports which version was applied.
  * @throws UnsupportedVersionError   annotation names a version outside 1–5
  * @throws UnimplementedVersionError version is recognised but not built yet
@@ -114,6 +136,8 @@ export function compileScript(source: string, opts: TranspileOptions = {}): Comp
   const pipeline = PIPELINES[version];
 
   if (!pipeline) throw new UnimplementedVersionError(version);
+
+  if (version >= 4) refuseReturnType(source, version);
 
   const { tree, errorCount, errors } = pipeline.parse(source);
   const noVersionLine = opts.version === undefined && !hasVersionLine(source);

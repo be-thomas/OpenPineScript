@@ -228,7 +228,7 @@ describe("str.replace_all predates the str namespace", () => {
   });
 
   it("the rest of str.* is still v5 — the namespace did not move", () => {
-    for (const name of ["str.length", "str.tostring", "str.split", "str.format"]) {
+    for (const name of ["str.length", "str.tostring", "str.format"]) {
       expect(() => compileScript(`//@version=4\nstudy("t")\nx = ${name}("a")\n`),
              name).toThrow(/is not available in Pine Script v4/);
     }

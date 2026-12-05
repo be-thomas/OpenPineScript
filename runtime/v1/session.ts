@@ -20,7 +20,7 @@ import { compile, Context } from "./index";
 import { paletteColor } from "./palette";
 import { specSeconds } from "./timeframes";
 import { requestKey } from "./stdlib/request";
-import type { Context as Ctx, PineLocation, PlotData, ScriptMeta, SecurityCandle, Drawing, LogEntry, Position, InputDef, Trade, EquityPoint } from "./context";
+import type { Context as Ctx, PineLocation, PlotData, ScriptMeta, SecurityCandle, Drawing, LogEntry, AlertEntry, AlertConditionDecl, Position, InputDef, Trade, EquityPoint } from "./context";
 
 // ─── Wire contract (mirrors ui-engine-control-protocol §5) ─────────────────────
 
@@ -228,7 +228,14 @@ export interface SimResult {
      * a host can align it to the chart.
      */
     logs: LogEntry[];
-    alerts: any[];
+    /**
+     * The `alert()` calls fired on realtime bars and the `alertcondition()`
+     * calls whose condition was true (any bar; a host filters to the realtime
+     * bar), in chart bar indices like `logs`. See `Session.currentAlerts` for the live read.
+     */
+    alerts: AlertEntry[];
+    /** Every `alertcondition()` the script declares, fired or not, in source order, one per title. */
+    alertConditions: AlertConditionDecl[];
     errors: EngineError[];
     /**
      * Arguments the script passed that this engine does not implement, and so
@@ -258,6 +265,12 @@ export interface RenderDelta {
     time: number;
     provisional: true;
     series: Array<{ id: string; value?: number; ohlc?: [number, number, number, number]; color?: string }>;
+    /**
+     * Alerts the latest execution of the forming bar fired (this tick only; a
+     * tick re-runs the bar, so earlier ticks' alerts are not repeated), in chart
+     * bar indices. `alert()` fires here only on a realtime tick.
+     */
+    alerts: AlertEntry[];
 }
 
 export interface Candle { time: number; open: number; high: number; low: number; close: number; volume: number }
@@ -729,7 +742,8 @@ export function buildRenderModel(ctx: Ctx, pad = 0): Omit<SimResult, "protocolVe
         // later drawing overlaps an earlier one on TradingView too.
         drawings: [...ctx.drawings.values()].map((d) => (pad > 0 ? withChartIndices(d, pad) : d)),
         logs: pad > 0 ? ctx.logs.map((l) => ({ ...l, bar: l.bar + pad })) : ctx.logs.slice(),
-        alerts: [], // alertcondition: reserved (P2)
+        alerts: pad > 0 ? ctx.alerts.map((a) => ({ ...a, bar: a.bar + pad })) : ctx.alerts.slice(),
+        alertConditions: [...ctx.alertConditions.values()],
         droppedArguments: [...ctx.droppedArguments],
         derivedRequests: [...ctx.derivedSecurities],
     };
@@ -1244,7 +1258,7 @@ export class Session {
      * calc_on_every_tick off executes only here, so this is its first execution
      * (`isnew` true) as well as its confirmed one.
      */
-    commit(finalCandle?: Candle): { barIndex: number } {
+    commit(finalCandle?: Candle): { barIndex: number; alerts: AlertEntry[] } {
         const ctx = this.ctx, exec = this.exec;
         if (!ctx || !exec) throw new Error("compile() first");
         const everyTick = this.meta?.kind !== "strategy" || this.meta?.calc_on_every_tick !== false;
@@ -1259,8 +1273,22 @@ export class Session {
         }
         this.lastTick = null;
         const barIndex = ctx.currentBarIndex + this.barOffset;
+        const alerts = this.currentAlerts();
         ctx.commitBar();
-        return { barIndex };
+        return { barIndex, alerts };
+    }
+
+    /**
+     * How a host reads the alerts of the CURRENT realtime execution: the value
+     * `tick()` returns as `delta.alerts` and `commit()` as `alerts` (the bar's
+     * closing execution), or this call right after either. Chart bar indices,
+     * `{bar, time, title, message, freq?}`. Only the latest execution of the
+     * forming bar is listed; `render().alerts` holds every alert of the run.
+     */
+    currentAlerts(): AlertEntry[] {
+        const ctx = this.ctx;
+        if (!ctx) throw new Error("runHistory() first");
+        return ctx.alerts.slice(ctx.alertsExecStart).map((a) => ({ ...a, bar: a.bar + this.barOffset }));
     }
 
     private deltaForFormingBar(): RenderDelta {
@@ -1274,7 +1302,7 @@ export class Session {
             else if (d.type === "bgcolor" || d.type === "barcolor") series.push({ id, color: (d as any).color });
             else series.push({ id, value: (d as any).value });
         }
-        return { barIndex: i + this.barOffset, time: ctx.time, provisional: true, series };
+        return { barIndex: i + this.barOffset, time: ctx.time, provisional: true, series, alerts: this.currentAlerts() };
     }
 }
 
@@ -1353,7 +1381,7 @@ export function runScript(
             barsProcessed: 0, series: [], fills: [], trades: [],
             position: { size: 0, avgPrice: 0 }, summary: null,
             performance: null, equity: [],
-            drawings: [], logs: [], alerts: [], errors: compiled.errors, droppedArguments: [],
+            drawings: [], logs: [], alerts: [], alertConditions: [], errors: compiled.errors, droppedArguments: [],
             warnings: opts.chart ? [] : [CHART_NOT_SET_WARNING],
         };
     }

@@ -886,12 +886,15 @@ export const polyline = {
         xloc: any = "bar_index", line_color: any = undefined, fill_color: any = undefined,
         line_style: any = "solid", line_width: any = 1, force_overlay: any = false,
     ) => {
+        // An `na` array is valid Pine (TradingView creates an empty polyline).
         const raw = v(points);
-        if (!Array.isArray(raw)) {
+        const isNa = raw === undefined || raw === null || (typeof raw === "number" && Number.isNaN(raw));
+        if (!isNa && !Array.isArray(raw)) {
             throw new Error("polyline.new: points must be an array of chart.point objects");
         }
+        const list: any[] = isNa ? [] : raw;
         return ctx.newDrawing("polyline", {
-            points: raw.map(p => ({ ...v(p) })),
+            points: list.map(p => ({ ...v(p) })),
             curved: Boolean(v(curved)), closed: Boolean(v(closed)),
             xloc: v(xloc), line_color: v(or(line_color, paletteColor(ctx, "blue"))), fill_color: v(fill_color),
             line_style: v(line_style), line_width: n(line_width),
