@@ -453,16 +453,15 @@ export function tickerid(prefix: any, ticker: any, _session?: any, _adjustment?:
  * inspectable. Signature-compatible so real scripts run. See R-10.
  */
 export function alertcondition(ctx: Context, condition: any, title?: any, message?: any): void {
+    const t = String(title ?? "");
+    const m = String(message ?? "");
+    // Declared on every call, fired or not: a host lists these as the alerts a
+    // user can create from the script. First declaration of a title wins.
+    if (!ctx.alertConditions.has(t)) ctx.alertConditions.set(t, { title: t, message: m });
     const fired = Boolean(condition && typeof condition.valueOf === "function"
         ? condition.valueOf() : condition);
     if (!fired) return;
-    (ctx as any).alerts ??= [];
-    (ctx as any).alerts.push({
-        bar: ctx.currentBarIndex,
-        time: ctx.time,
-        title: String(title ?? ""),
-        message: String(message ?? ""),
-    });
+    ctx.alerts.push({ bar: ctx.currentBarIndex, time: ctx.time, title: t, message: m });
 }
 
 /**
@@ -495,8 +494,7 @@ export function alertcondition(ctx: Context, condition: any, title?: any, messag
  */
 export function alert(ctx: Context, message: any, freq?: any): void {
     if (!ctx.is_realtime) return;
-    (ctx as any).alerts ??= [];
-    (ctx as any).alerts.push({
+    ctx.alerts.push({
         bar: ctx.currentBarIndex,
         time: ctx.time,
         title: "",

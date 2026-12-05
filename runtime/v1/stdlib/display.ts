@@ -51,6 +51,14 @@ export const display = {
     /** The status line above the chart. */
     status_line: 8,
 
+    /**
+     * Pine Screener columns (v6 only, gated in ./renames6.ts). Screener-only: a
+     * plot with just this flag draws nothing on the chart. TradingView v6
+     * reports `display.data_window + display.pine_screener` as 18 and
+     * `display.pine_screener` alone as 16; it is not part of `all` here.
+     */
+    pine_screener: 16,
+
     /** Every location at once — the default. The sum of the four above. */
     all: 1 + 2 + 4 + 8,
 };

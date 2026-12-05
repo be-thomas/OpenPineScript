@@ -54,6 +54,8 @@ export type {
     FillData,
     Drawing,
     LogEntry,
+    AlertEntry,
+    AlertConditionDecl,
     ScriptMeta,
     SecurityCandle,
     InputDef,

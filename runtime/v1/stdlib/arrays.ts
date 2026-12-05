@@ -42,6 +42,18 @@ function arr(id: any, fn: string): any[] {
     return a;
 }
 
+/** `arr`, for the bool-only functions: a non-bool element is not valid Pine. */
+function boolArr(id: any, fn: string): any[] {
+    const a = arr(id, fn);
+    for (const x of a) {
+        const e = val(x);
+        if (typeof e === "boolean" || e === undefined || e === null
+            || (typeof e === "number" && Number.isNaN(e))) continue;
+        throw new Error(`array.${fn}: expected an array of bool, got an element of type ${typeof e}`);
+    }
+    return a;
+}
+
 /**
  * Pine reports an out-of-range index rather than returning na.
  *
@@ -385,6 +397,41 @@ export const array = {
     binary_search_rightmost: (ctx: Context, id: any, value: any, sort_field?: any) => {
         const a = arr(id, "binary_search_rightmost");
         return searchByField(a, value, byField(ctx, a) ? sort_field : NO_FIELD, "right");
+    },
+
+    // --- Bool arrays -------------------------------------------------------
+    // v5+, bool arrays only (the transpiler refuses other element types).
+    // TradingView: an EMPTY array gives false for BOTH — `every` is not
+    // vacuously true. `na` elements are not true.
+    some: (id: any) => boolArr(id, "some").some(x => val(x) === true),
+    every: (id: any) => {
+        const a = boolArr(id, "every");
+        return a.length > 0 && a.every(x => val(x) === true);
+    },
+
+    /** A NEW array of absolute values; `na` stays `na` and the source is untouched. */
+    abs: (id: any) => arr(id, "abs").map(x => {
+        const n = Number(val(x));
+        return Number.isNaN(n) ? NaN : Math.abs(n);
+    }),
+
+    /**
+     * `array.percentrank(id, index)` (v5+; v4 unprobed, stays refused): the share
+     * of the OTHER elements that are <= the one at `index`, as a percentage of
+     * (size - 1). `na` elements count in the denominator but never in the
+     * numerator. TradingView: [1,5,3,2,3] at 0,1,2,4 -> 0,100,75,75; [1,na,3,2]
+     * at 2 -> 66.6667. An na value at `index` has no capture; it gives na.
+     */
+    percentrank: (id: any, index: any): number => {
+        const a = arr(id, "percentrank").map(x => Number(val(x)));
+        // TradingView (v5 and v6, function and method form): a bad index stops
+        // the script, and v6's negative indexing does not apply here.
+        const i = bounds(a, index, "percentrank");
+        const v = a[i];
+        if (v === undefined || Number.isNaN(v) || a.length < 2) return NaN;
+        let n = 0;
+        for (let j = 0; j < a.length; j++) if (j !== i && a[j] <= v) n++;
+        return (n / (a.length - 1)) * 100;
     },
 
     // --- Search ------------------------------------------------------------

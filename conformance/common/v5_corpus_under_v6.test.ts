@@ -48,6 +48,9 @@ const KNOWN_INCOMPATIBLE: Record<string, RegExp> = {
   // A published user script (LuxAlgo), kept as written: `bool active = na`.
   // MG §"Boolean values cannot be na".
   "conformance/v5/parity/harness_ict_silver_bullet.pine": /a 'bool' cannot be 'na'/,
+  // `method getType(bool this) => na(this) ? …` — MG §"Boolean values cannot be
+  // na". TradingView refuses this method under v6 (own probe, 2026-12-05).
+  "examples/v5/tradingview-docs/v5-language-methods-11.pine": /does not accept a 'bool'/,
 };
 
 describe("the v5 corpus under v6", () => {

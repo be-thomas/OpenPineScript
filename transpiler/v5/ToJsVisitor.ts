@@ -1162,6 +1162,12 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       return this.withCallee(name, () => this.emitSecurity(ctx as any));
     }
 
+    if (name === "array.some" || name === "array.every") {
+      const first = ctx.fun_actual_args?.()?.pos_args?.();
+      const arg = first ? this.positionalArgs(first as any)[0] : null;
+      this.enforceBoolArray(name.slice(6), arg ? (this.typeOfInitialiser(arg) ?? this.argumentType(arg)) : null, ctx);
+    }
+    if (name === "array.percentrank") this.enforceIntIndexLiteral("percentrank", ctx, 1);
     if (name === "strategy.exit") this.enforceExitCondition(ctx);
     if (name.startsWith("strategy.")) this.enforceWhenIsBool(name, ctx);
 
@@ -1390,6 +1396,10 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     );
     const tail = args ? `, ${args}` : "";
     const at = this.getLocId(ctx as SourceLocated);
+    if (!this.userMethods.has(method)) {
+      this.enforceBoolArray(method, receiverType, ctx);
+      this.enforceIntIndexLiteral(method, ctx, 0);
+    }
 
     if (this.userMethods.has(method)) {
       // The receiver here is a VALUE — the previous link's result — and not a
@@ -1448,7 +1458,10 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
 
     // A type named like a built-in namespace (`type str`) answers `new` and
     // `copy`; every other member is still the built-in's (`str.tostring`).
-    if (this.userTypes.has(root)
+    // A parameter or local named like its type (`f(hz hz) => hz.LN.size()`)
+    // is that value inside the body; only `new` still reaches the type.
+    const shadowed = tail !== "new" && this.localTypes.some(scope => scope.has(root));
+    if (this.userTypes.has(root) && !shadowed
         && !((tail !== "new" && tail !== "copy") && name in this.registry)) {
       return this.emitTypeCall(root, tail, ctx);
     }
@@ -1653,6 +1666,10 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     const tail = args ? `, ${args}` : "";
 
     const callId = `"${receiver}.${method}${this.getLocId(ctx as SourceLocated)}"`;
+    if (!this.userMethods.has(name)) {
+      this.enforceBoolArray(name, this.typeOfPath(receiver, fields), ctx);
+      this.enforceIntIndexLiteral(name, ctx, 0);
+    }
 
     if (this.userMethods.has(name)) {
       // An overload set resolves on the receiver's declared type; a name with a
@@ -1710,6 +1727,44 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       return `ctx.call("${method}${at}", ${fn}, ${receiver}${tail})`;
     }
     return `ctx.builtinMethod("${at}", ${receiver}, ${JSON.stringify(method)}${tail})`;
+  }
+
+  /**
+   * `array.some` and `array.every` take a bool array only; TradingView refuses
+   * `array.some(array.from(0.0, 1.0))` at compile time (v6). A type this pass
+   * cannot state is left to the runtime, which checks the elements.
+   */
+  protected enforceBoolArray(fn: string, type: string | null, ctx: ParserRuleContext): void {
+    if ((fn !== "some" && fn !== "every") || type === null) return;
+    const t = normaliseType(type);
+    if (!t.startsWith("array<") || t === "array<bool>") return;
+    throw this.err(
+      ctx,
+      `Cannot call 'array.${fn}' with an argument of type '${t}': it takes an 'array<bool>'.`,
+    );
+  }
+
+  /**
+   * `array.percentrank`'s `index` is a "series int": TradingView refuses a float
+   * literal there (`index`=1.5) at compile time. Only a plain numeric literal
+   * with a '.' or an exponent is refused; anything else is left to the runtime.
+   * `at` is the index's positional slot (1 for `array.percentrank(id, index)`,
+   * 0 for the method form `id.percentrank(index)`).
+   */
+  protected enforceIntIndexLiteral(fn: string, ctx: any, at: number): void {
+    if (fn !== "percentrank") return;
+    const args = ctx.fun_actual_args?.();
+    const node = (args?.pos_args?.() ? this.positionalArgs(args.pos_args()) : [])[at]
+      ?? (args?.kw_args?.()?.kw_arg?.() ?? []).find((k: any) => k.id().getText() === "index")?.arith_expr?.();
+    if (!node) return;
+    const text = String(node.getText()).replace(/^\(+|\)+$/g, "");
+    if (!/^-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?$/.test(text) || /^-?\d+$/.test(text)) return;
+    const qq = this.version === 5 ? "'" : '"';
+    throw this.err(
+      ctx,
+      `Cannot call ${qq}array.${fn}${qq} with argument ${qq}index${qq}=${qq}${text}${qq}. ` +
+      `An argument of ${qq}literal float${qq} type was used but a ${qq}series int${qq} is expected.`,
+    );
   }
 
   /** Runs `emit` with `name` on the callee stack, so visitKw_arg can see it. */
@@ -1770,6 +1825,13 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
   /** The definition currently being emitted, when its name is overloaded. */
   private emittingOverload: FnOverload | null = null;
 
+  /**
+   * The enclosing functions' PARAMETERS and their declared types (null when
+   * untyped), innermost last: unlike `localTypes` this never gains the body's
+   * locals, so it says which names a parameter fixes the type of.
+   */
+  protected parameterTypes: Array<Map<string, string | null>> = [];
+
   /** The function or method whose body is being emitted, overloaded or not. */
   private enclosingDefinition: { name: string; sig: FnOverload } | null = null;
 
@@ -1790,8 +1852,12 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       params.set(p.id().getText(), p.field_type?.()?.getText() ?? null);
     }
     this.localTypes.push(params);
+    this.parameterTypes.push(new Map(params));
     try { return body(); }
-    finally { this.emittingOverload = previous; this.enclosingDefinition = enclosing; this.localTypes.pop(); }
+    finally {
+      this.emittingOverload = previous; this.enclosingDefinition = enclosing;
+      this.localTypes.pop(); this.parameterTypes.pop();
+    }
   }
 
   override visitFun_def_singleline(node: ParserRuleContext): string {
@@ -2440,11 +2506,31 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
    * declaration.
    */
   protected typeOfName(name: string): string | null {
+    // A typed local of an enclosing block wins: `Liq s` in one `if` and
+    // `Setup s` in its sibling are two locals, each with its own type.
+    for (let i = this.blockTypes.length - 1; i >= 0; i--) {
+      const t = this.blockTypes[i].get(name);
+      if (t !== undefined) return t;
+    }
     for (let i = this.localTypes.length - 1; i >= 0; i--) {
       const t = this.localTypes[i].get(name);
       if (t !== undefined) return t;
     }
     return this.scopes.staticTypes?.get(name) ?? this.scriptTypes.get(name) ?? null;
+  }
+
+  /**
+   * The typed locals of each block being emitted (an `if`, `for` or `while`
+   * body), innermost last. The scope pass keeps one type per name for the whole
+   * script, so sibling blocks declaring the same name with different types need
+   * this to resolve a method call on either.
+   */
+  private blockTypes: Array<Map<string, string>> = [];
+
+  override visitStmts_block(ctx: any): string {
+    this.blockTypes.push(new Map());
+    try { return super.visitStmts_block(ctx); }
+    finally { this.blockTypes.pop(); }
   }
 
   /** Script-scope types settled by an initialiser, beyond the scope pass's. */
@@ -2554,6 +2640,10 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       // Script scope: what the scope pass could not settle, the initialiser may.
       const type = this.typeOfInitialiser(ctx.arith_expr?.() ?? null);
       if (type) this.scriptTypes.set(ctx.id().getText(), type);
+    }
+    if (this.blockTypes.length > 0) {
+      const type = ctx.field_type?.()?.getText() ?? this.typeOfInitialiser(ctx.arith_expr?.() ?? null);
+      if (type) this.blockTypes[this.blockTypes.length - 1].set(ctx.id().getText(), type);
     }
     if (this.localTypes.length > 0) {
       const declared: string | null = ctx.field_type?.()?.getText() ?? null;

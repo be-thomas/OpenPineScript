@@ -263,6 +263,10 @@ export const V4_ONLY_NAMES: readonly string[] = [
     // precision to ticks". It is the ONLY `str.` name any v4 example spells,
     // which is why the namespace stays v5 and this one member is named here.
     "str.replace_all",
+
+    // Probed on TradingView at v4 only (a chart run of
+    // `array.size(str.split("a,b,c", ","))` plots 3); v1-v3 stay refused.
+    "str.split",
 ];
 
 export const V4_RENAMES: readonly RenameSpec[] = [

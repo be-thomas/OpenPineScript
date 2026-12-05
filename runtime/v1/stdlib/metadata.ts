@@ -356,6 +356,38 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
           is_value: false,
           ref: arrays.array["binary_search_rightmost"]
       },
+      "array.some": {
+          uses_context: false,
+          args: ["id"],
+          is_getter: false,
+          returns: {"kind":"scalar","type":"any"},
+          is_value: false,
+          ref: arrays.array["some"]
+      },
+      "array.every": {
+          uses_context: false,
+          args: ["id"],
+          is_getter: false,
+          returns: {"kind":"scalar","type":"any"},
+          is_value: false,
+          ref: arrays.array["every"]
+      },
+      "array.abs": {
+          uses_context: false,
+          args: ["id"],
+          is_getter: false,
+          returns: {"kind":"scalar","type":"any"},
+          is_value: false,
+          ref: arrays.array["abs"]
+      },
+      "array.percentrank": {
+          uses_context: false,
+          args: ["id","index"],
+          is_getter: false,
+          returns: {"kind":"scalar","type":"any"},
+          is_value: false,
+          ref: arrays.array["percentrank"]
+      },
       "array.includes": {
           uses_context: false,
           args: ["id","value"],
@@ -1571,6 +1603,14 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
           returns: {"kind":"scalar","type":"any"},
           is_value: true,
           ref: display.display["status_line"]
+      },
+      "display.pine_screener": {
+          uses_context: false,
+          args: [],
+          is_getter: false,
+          returns: {"kind":"scalar","type":"any"},
+          is_value: true,
+          ref: display.display["pine_screener"]
       },
       "display.all": {
           uses_context: false,

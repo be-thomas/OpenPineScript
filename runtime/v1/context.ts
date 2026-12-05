@@ -185,6 +185,26 @@ export interface LogEntry {
     readonly time: number;
 }
 
+/**
+ * One alert the script fired: an `alert()` call on a realtime bar, or an
+ * `alertcondition()` whose condition was true. `bar` is the run's own bar
+ * index (a result adds its `calc_bars_count` offset); `freq` is set by
+ * `alert()` only.
+ */
+export interface AlertEntry {
+    readonly bar: number;
+    readonly time: number;
+    readonly title: string;
+    readonly message: string;
+    readonly freq?: string;
+}
+
+/** An `alertcondition()` the script declares, whether or not it ever fired. */
+export interface AlertConditionDecl {
+    readonly title: string;
+    readonly message: string;
+}
+
 // --- Plot Data: Discriminated Union ---
 // Each plot type stores only the fields it needs.
 // Frontend can switch on `type` to map to KlineCharts structures.
@@ -990,6 +1010,27 @@ export class Context {
     public logs: LogEntry[] = [];
 
     /**
+     * Alerts fired, in order (see `AlertEntry`). A realtime bar re-executes on
+     * every tick after rolling back, so `applyTick` drops what the previous
+     * execution of the forming bar fired: no bar's alerts are listed twice.
+     */
+    public alerts: AlertEntry[] = [];
+
+    /**
+     * Every `alertcondition()` the script declares, by title, in source order of
+     * first call. Recorded on each call whatever the condition's value, so a
+     * script whose conditions never fire still declares them.
+     */
+    public alertConditions: Map<string, AlertConditionDecl> = new Map();
+
+    /**
+     * Index into `alerts` where the current execution's alerts begin. Set by
+     * `applyTick`; `alerts.slice(alertsExecStart)` is what the latest realtime
+     * execution fired (what `Session.tick` / `commit` return).
+     */
+    public alertsExecStart = 0;
+
+    /**
      * Wall-clock time reported by `timenow`, in ms.
      *
      * Settable so a backtest or replay is reproducible — reading Date.now()
@@ -1742,6 +1783,9 @@ export class Context {
         // Logs are output for the same reason drawings are: a second pass that
         // inherited the first's lines would report every bar twice.
         this.logs = [];
+        this.alerts = [];
+        this.alertConditions.clear();
+        this.alertsExecStart = 0;
         // A seeded random stream restarts too, or a re-run of the same script
         // over the same bars would draw different numbers — which is precisely
         // what a seed exists to prevent.
@@ -3813,6 +3857,9 @@ export class Context {
     public get realtimeBarStates(): boolean { return this.profile.version >= 5; }
 
     public applyTick(time: number, open: number, high: number, low: number, close: number, volume: number) {
+        // This execution's alerts start here; a rolled-back execution's are dropped.
+        if (this.committedSnapshot !== null) this.alerts.length = this.alertsExecStart;
+        this.alertsExecStart = this.alerts.length;
         if (this.committedSnapshot === null) {
             this.committedSnapshot = this.captureSnapshot(); // baseline = state after last commit
             if (this.realtimeBarStates) this.is_new = true;  // first execution of this bar

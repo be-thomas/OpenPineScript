@@ -74,6 +74,8 @@ export const V6_ONLY_NAMES: readonly string[] = [
     "syminfo.isin",
     // January 2026. `request` is a v5 namespace, so the member is listed.
     "request.footprint",
+    // Probed on TradingView: v6 compiles it, v5 says "Undeclared identifier".
+    "display.pine_screener",
 ];
 
 /**
