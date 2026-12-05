@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.2 (2026-12-05)
+
+### Engine
+- **Alerts in run results.** The run result's `alerts` lists every fired alert as `{bar, time, title, message, freq?}`; it used to be empty. `alert()` fires on realtime bars only; `alertcondition()` records every bar where its condition is true. `alertConditions` lists every `alertcondition()` the script declares, fired or not. `session.tick()` and `commit()` return the alerts that execution fired, and re-running the forming bar does not count an alert twice. `AlertEntry` and `AlertConditionDecl` are exported.
+- **`array.some` and `array.every`** (v5, v6): bool arrays only; a float array is a compile error, as on TradingView. An empty array gives false for both.
+- **`array.abs`** (v5, v6) returns a new array; `na` stays `na`.
+- **`array.percentrank`** (v5, v6), function and method form. A bad index stops the script with TradingView's "Index N is out of bounds" error, and a float literal index is a compile error.
+- **`polyline.new(na)`** creates one empty polyline instead of stopping the script.
+- **`display.pine_screener`** (v6) and **`str.split`** (v4) are available.
+- **Compiler fixes, matched to TradingView:**
+  - A parameter named after its own type (`f(hz hz) => hz.LN.unshift(close)`) compiles.
+  - The same name with different user types in sibling blocks keeps its own type for method calls.
+  - v6 `na()` / `nz()` refuse a typed `bool` parameter, and accept an untyped parameter or a `float` parameter that shares its name with a `bool` elsewhere.
+  - A function declared with a return type (`float f(x) => ...`) is refused with a clear message.
+
 ## 0.2.1 (2026-11-25)
 
 ### CLI
