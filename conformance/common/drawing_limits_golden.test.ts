@@ -18,7 +18,7 @@ const DIR = join(__dirname, "..", "v5", "parity");
 const SCRIPT = readFileSync(join(DIR, "probe_drawing_limits.pine"), "utf8");
 const CSV = readFileSync(join(DIR, "probe_drawing_limits.BTCUSDT.5.csv"), "utf8");
 
-const tv = CSV.split("\n").slice(1).filter(Boolean).map(line => {
+const tv = CSV.split(/\r?\n/).slice(1).filter(Boolean).map(line => {
   const m = line.slice(line.indexOf(",") + 1);
   return m.startsWith('"') ? m.slice(1, -1).replace(/""/g, '"') : m;
 });

@@ -272,7 +272,7 @@ ${registryEntries.join("\n")}
     // runs this.
     if (process.argv.includes("--check")) {
         const current = fs.existsSync(outputFile) ? fs.readFileSync(outputFile, "utf8") : "";
-        if (current !== content) {
+        if (current.replace(/\r\n/g, "\n") !== content) {
             console.error(`metadata.ts is stale: regenerate with \`npx ts-node scripts/common/generate-metadata.ts\`.`);
             process.exit(1);
         }

@@ -28,12 +28,14 @@
 import * as esbuild from "esbuild";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BUNDLE_OPTIONS } from "./bundle-options.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const DIST = path.join(ROOT, "dist");
+const tsc = createRequire(import.meta.url).resolve("typescript/bin/tsc");
 
 fs.rmSync(DIST, { recursive: true, force: true });
 fs.mkdirSync(DIST, { recursive: true });
@@ -65,7 +67,7 @@ fs.chmodSync(path.join(DIST, "cli.mjs"), 0o755);
 // Types. `--noEmitOnError false` is the default, so the declarations are
 // written even though the generated parsers do not typecheck cleanly.
 try {
-  execFileSync("npx", ["tsc", "-p", "tsconfig.build.json"], { cwd: ROOT, stdio: "pipe" });
+  execFileSync(process.execPath, [tsc, "-p", "tsconfig.build.json"], { cwd: ROOT, stdio: "pipe" });
 } catch {
   // tsc exits non-zero on those pre-existing errors; what matters is whether
   // it still wrote the declaration for the entry point.
