@@ -9,8 +9,8 @@ No TradingView account, no cloud, no execution quota. GPL-3.0. No install needed
 [![npm](https://img.shields.io/npm/v/openpinescript?style=flat-square)](https://www.npmjs.com/package/openpinescript)
 [![npm downloads](https://img.shields.io/npm/dm/openpinescript?style=flat-square)](https://www.npmjs.com/package/openpinescript)
 [![PyPI](https://img.shields.io/pypi/v/openpinescript?style=flat-square)](https://pypi.org/project/openpinescript/)
-[![TradingView parity](https://img.shields.io/badge/TradingView_parity-112_columns_×_2%2C474_bars-7B3FE4?style=flat-square)](docs/common/CONFORMANCE.md)
-[![Tests](https://img.shields.io/badge/tests-4%2C400%2B_passing-22C55E?style=flat-square)](docs/common/CONFORMANCE.md#testing)
+[![TradingView parity](https://img.shields.io/badge/TradingView_parity-93.3%25_of_17%2C281_scripts-7B3FE4?style=flat-square)](#%EF%B8%8F-verified-against-tradingview-itself)
+[![Tests](https://img.shields.io/badge/tests-9%2C000%2B_passing-22C55E?style=flat-square)](docs/common/CONFORMANCE.md#testing)
 [![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue?style=flat-square)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/be-thomas/OpenPineScript?style=flat-square)](https://github.com/be-thomas/OpenPineScript/stargazers)
 
@@ -23,6 +23,18 @@ No TradingView account, no cloud, no execution quota. GPL-3.0. No install needed
 </div>
 
 ---
+
+> ### 🎉 OpenPineScript 1.0 is here: the TradingView parity release
+>
+> We ran **17,281 Pine scripts on TradingView and on this engine, side by side**,
+> and compared everything they produce: plots, drawings, trades, strategy statistics
+> and logs. **93.3% now match TradingView exactly.** Every difference we fixed on the way
+> was settled the same way: small probe scripts run on TradingView itself, in every Pine
+> version that has the feature, v1 to v6. Then each answer was pinned by a test built
+> from TradingView's own output.
+>
+> That corpus is why we're calling this 1.0. `npm install openpinescript@1` ·
+> `pip install openpinescript` · [what changed in 1.0](CHANGELOG.md)
 
 **OpenPineScript is an open-source Pine Script engine**, a TradingView
 alternative and Pine Script backtester for running Pine Script on your own machine. It transpiles TradingView
@@ -71,11 +83,11 @@ inside the browser tab.
 </div>
 
 Paste a script, press apply, and watch it draw. The engine runs on your own
-machine, so there is no compile queue and no round trip to wait for — the same
+machine, with no account and no server in between — the same
 properties this repository gives you at the command line, with a chart attached.
 
 - **Runs Pine Script v1–v6 unchanged.** Paste a script, press Apply; an old v1 to v3 script does not need upgrading first.
-- **Local execution.** This engine in a Web Worker in your browser tab: no compile queue, no server round trip.
+- **Local execution.** This engine in a Web Worker in your browser tab: your script runs on your machine.
 - **Unlimited indicators, no ads, free.** No paid tier raises a cap.
 - **A strategy tester** with commission and slippage, with the fill rules written out on the site and in this repository.
 - **Checked against TradingView's own output.** The engine underneath is the one this repository verifies, and it is open source, GPL-3.
@@ -120,19 +132,11 @@ import { Session } from "openpinescript";
 - **Free and open source.** GPL-3.0, with the grammar, emitter and broker emulator all in this repository: a TradingView alternative whose arithmetic you can read.
 - **No account, no quota.** Your data, your machine, your loop budget. No rate limit, no network, no execution cap.
 - **Private.** Your scripts and data stay on your machine; nothing is uploaded.
-- **Verified against TradingView.** 112 indicator, control-flow and broker columns matched **bar for bar** against TradingView's own output. Not against a spec, against the platform.
+- **Verified against TradingView.** 93.3% of a 17,281-script corpus matches TradingView exactly (plots, drawings, trades, statistics and logs), plus 112 indicator, control-flow and broker columns matched **bar for bar**. Not against a spec, against the platform.
 - **Every version, v1–v6.** Each has its own grammar and emitter, so a v2 script is parsed by a parser that has never heard of `var`.
 - **JavaScript and Python.** `npm install openpinescript` / `pip install openpinescript`. Pine Script to JavaScript: emit readable JS and embed it in a worker, a server, a browser or a CI job. Pine Script in Python: a thin wrapper over the same engine.
 - **Built for automation.** JSON output, exit codes, input overrides, and a comparison mode that diffs your run against a TradingView export.
-- **4,400+ tests.** Differential testing against an independent oracle, a full version matrix, 763 real scripts from TradingView's docs, and the parity suites above.
-
----|---|
-| 📊 **Numbers you can trust** | 112 indicator, control-flow and broker columns matched **bar for bar** against TradingView's own output. Not against a spec — against the platform. |
-| 🔌 **Completely offline** | Your data, your machine, your loop budget. No account, no quota, no rate limit, no network. |
-| 🗂️ **Six language versions** | v1 → v6, each with its own grammar and emitter, so a v2 script is parsed by a parser that has never heard of `var`. |
-| 🔁 **Pine → JavaScript** | Emit readable JS and embed it anywhere — a worker, a server, a browser, a CI job. |
-| 🤖 **Built for automation** | JSON output, exit codes, input overrides, and a comparison mode that diffs your run against a TradingView export. |
-| 🧪 **4,400+ tests** | Differential testing against an independent oracle, a full version matrix, 763 real scripts from TradingView's docs, and the parity suites above. |
+- **9,000+ tests.** Differential testing against an independent oracle, a full version matrix, 763 real scripts from TradingView's docs, and the parity suites above.
 
 ---
 
@@ -141,7 +145,32 @@ import { Session } from "openpinescript";
 Most engines are tested against a specification or a reference implementation.
 Neither catches an indicator that is subtly and **consistently** wrong.
 
-So nine harness scripts were run **inside TradingView**, their per-bar output
+### The 17,281-script parity corpus
+
+<div align="center">
+
+### **17,281 scripts · Pine v1–v6 · 93.3% match TradingView exactly**
+
+</div>
+
+The 1.0 release is measured against a corpus of **17,281 Pine scripts**: indicators
+and strategies in every Pine version, each run on TradingView and on this
+engine over the same bars. A script counts as a match only when **everything** it
+produces agrees: every plot value, every drawing, every
+trade with its price and size, the strategy tester's statistics, and the log. One wrong
+value anywhere and the whole script counts as a miss; scripts we haven't checked yet
+count as misses too.
+
+When a script disagreed, we didn't guess. We wrote a small probe script for that one
+behaviour, ran it on TradingView in **each Pine version that has the feature**, and
+changed the engine to match what TradingView actually does. Every answer is pinned by a
+test built from TradingView's own output, so it stays fixed. That is how strategy fills
+and margin calls, `request.security` on other timeframes, sessions across daylight-saving
+days and `math.*` results down to the last bit came to match.
+
+### The column harnesses
+
+Before the corpus, nine harness scripts were run **inside TradingView**, their per-bar output
 copied back out, and replayed here against the same candles:
 
 <div align="center">
