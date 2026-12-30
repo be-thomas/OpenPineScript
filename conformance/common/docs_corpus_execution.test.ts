@@ -104,20 +104,10 @@ const EXPECTED: Record<string, RegExp> = {
   // Out-of-bounds and shape demos. Each says so in its own source or title.
   "v4/v4-essential-arrays-21.pine": /In 'array\.set\(\)' function\. Index 3 is out of bounds/,
   "v4/v4-essential-arrays-23.pine": /array\.push: expected an array, got na/,
-  // `lastHiBar = -highestbars(high, 100)` is `na` until 100 bars exist —
-  // TradingView's own output says so, which is what put the warm-up gate into
-  // `ta.highest`/`lowest`/`highestbars`/`lowestbars` — so `fillNo` is `na` and
-  // `array.get(c_fills, na)` has no element to return.
-  //
-  // ⚠ UNVERIFIED on TradingView. The page is about capping an index "to avoid a
-  // runtime error", so an error during the first 99 bars is plainly not what
-  // its author intended, and `array.get(id, na)` may well return `na` there
-  // rather than raise. Nothing in the manual states which, and no export covers
-  // it. Pinned with the cause named rather than quietly reverting a warm-up
-  // rule that TradingView's own numbers establish across two harnesses.
-  "v4/v4-essential-arrays-03.pine": /In 'array\.get\(\)' function\. Index NaN is out of bounds/,
-  // (The same page in its v5 spelling no longer raises: `array.get(id, na)` is na from v5 on,
-  // TradingView capture, popular-author batch 2026-11-21. v4 was not probed and still raises.)
+  // (`v4/v4-essential-arrays-03.pine` used to be here: `lastHiBar = -highestbars(high, 100)` is
+  // `na` for the first 99 bars, so `array.get(c_fills, na)` raised. `array.get(id, na)` is na at
+  // every version, TradingView ran a v4 script that does exactly this with no error
+  // (errors stream 2026-12, 0ec9ce1dcd), so it no longer raises.)
   "v5/v5-language-arrays-29.pine":  /In 'array\.set\(\)' function\. Index 3 is out of bounds/,
   "v5/v5-language-arrays-33.pine":  /array\.push: expected an array, got na/,
   // `input.int(0, "Array size")` defaults to an EMPTY array, and popping one is
@@ -156,12 +146,9 @@ const EXPECTED: Record<string, RegExp> = {
   "v5/v5-release-notes-00.pine": /request\.financial: no data was supplied/,
 
   "v4/v4-essential-non-standard-chart-types-data-03.pine": /^renko: /,
-  "v4/v4-essential-non-standard-chart-types-data-04.pine": /^linebreak: /,
   "v4/v4-essential-non-standard-chart-types-data-05.pine": /^kagi: /,
   "v4/v4-essential-non-standard-chart-types-data-06.pine": /^pointfigure: /,
   "v5/v5-concepts-non-standard-charts-data-03.pine": /^renko: /,
-  "v5/v5-concepts-non-standard-charts-data-04.pine": /^linebreak: /,
-  "v5/v5-concepts-non-standard-charts-data-05.pine": /^linebreak: /,
   "v5/v5-concepts-non-standard-charts-data-06.pine": /^pointfigure: /,
   "v5/v5-concepts-other-timeframes-and-data-35.pine": /^renko: /,
 };

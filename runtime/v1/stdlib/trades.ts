@@ -26,12 +26,13 @@
  * An open trade is one filled entry not yet fully closed (see ../openTrades),
  * so `strategy.opentrades` is the length of the list these functions index. A
  * partial close shrinks the oldest entry's size; it does not add a trade.
- * The excursions (`max_drawdown`, `max_runup`) are tracked for the position as
- * a whole, and every open trade reports that figure.
+ * The excursions (`max_drawdown`, `max_runup`) are each trade's own: measured from its
+ * own entry price along the bar path (see `Context.advanceExcursion`).
  */
 import { Context } from "../context";
 import { val } from "../../../utils/v2/common";
 import { openTrades } from "../openTrades";
+import { brokerFor } from "../broker";
 
 /**
  * The index of the oldest closed trade that is still inspectable.
@@ -71,6 +72,9 @@ function open(ctx: Context, n: any) {
   return Number.isFinite(index) && index >= 0 && index < list.length ? list[index] : null;
 }
 
+/** `x` to 10 significant digits. */
+const sig10 = (x: number): number => (Number.isFinite(x) ? Number(x.toPrecision(10)) : x);
+
 /** The trade's size as a signed number: positive long, negative short. */
 const signed = (ctx: Context, qty: number): number => (ctx.position.size < 0 ? -qty : qty);
 
@@ -88,27 +92,59 @@ export const strategy = {
     entry_id: (ctx: Context, trade_num: any = 0): any =>
       open(ctx, trade_num)?.id ?? NaN,
 
-    /** The trade's UNREALISED profit, in the strategy's currency. */
+    /**
+     * The trade's UNREALISED profit, in the strategy's currency, net of its entry commission and of the
+     * commission an exit at the current close would pay (TradingView, _probes/trades-2026-12/openprofit-comm:
+     * -71.884 = 19.58 - 45.722 - 45.742; strategy.openprofit stays gross).
+     */
     profit: (ctx: Context, trade_num: any = 0): number => {
       const t = open(ctx, trade_num);
-      return t ? (ctx.close - t.price) * signed(ctx, t.qty) : NaN;
+      // 0 for a trade that is not there (TradingView, _probes/drawings-2026-12/closedtrades-oob-out2).
+      if (!t) return 0;
+      const exitFee = brokerFor(ctx).exitCommissionAt(ctx.close, t.qty);
+      return ((ctx.close - t.price) * signed(ctx, t.qty) - (t.commission ?? 0) - exitFee) * ctx.accountRate();
     },
 
     /** The trade's direction as a signed size: positive long, negative short. */
     size: (ctx: Context, trade_num: any = 0): number => {
       const t = open(ctx, trade_num);
-      return t ? signed(ctx, t.qty) : NaN;
+      // 0 for a trade that is not there, flat or out of range (TradingView, _probes/trades-2026-12/otsize-v6:
+      // size(-1), size(1) and size(5) with one trade open, and every index while flat, are 0, not na).
+      return t ? signed(ctx, t.qty) : 0;
     },
 
-    /** The open position's largest adverse and favourable excursions so far. */
-    max_drawdown: (ctx: Context, trade_num: any = 0): number =>
-      open(ctx, trade_num) ? ctx.positionDrawdown : NaN,
-    max_runup: (ctx: Context, trade_num: any = 0): number =>
-      open(ctx, trade_num) ? ctx.positionRunup : NaN,
-    /** Unrealised result as a percentage of the entry value. */
+    /**
+     * The open trade's largest adverse and favourable excursions so far, through the current bar's close, in
+     * the strategy's currency (TradingView, v5 and v6: probes vprobe-excursion-2026-12 O1open, 52 of 52 rows).
+     */
+    max_drawdown: (ctx: Context, trade_num: any = 0): number => {
+      const t = open(ctx, trade_num);
+      return t ? ctx.tradeExcursion(t, t.qty, t.commission ?? 0, true).drawdown : 0;
+    },
+    max_runup: (ctx: Context, trade_num: any = 0): number => {
+      const t = open(ctx, trade_num);
+      return t ? ctx.tradeExcursion(t, t.qty, t.commission ?? 0, true).runup : 0;
+    },
+    /** The same excursions as a percentage of the entry value plus the entry commission (v6). */
+    max_drawdown_percent: (ctx: Context, trade_num: any = 0): number => {
+      const t = open(ctx, trade_num);
+      return t ? ctx.tradeExcursion(t, t.qty, t.commission ?? 0, true).drawdownPercent : 0;
+    },
+    max_runup_percent: (ctx: Context, trade_num: any = 0): number => {
+      const t = open(ctx, trade_num);
+      return t ? ctx.tradeExcursion(t, t.qty, t.commission ?? 0, true).runupPercent : 0;
+    },
+    /**
+     * `profit` (net of the entry commission and of an exit's at the close) as a percentage of the entry value plus
+     * the entry commission: TradingView, v5 and v6 (_probes/r4e1-2026-12/b10 otpp, 0.1% commission: a long of 1 at
+     * 78415.64 reads -114.49366 / (78415.64 + 78.41564) = -0.145863% at the next close; 90933023, f0ed8a96).
+     */
     profit_percent: (ctx: Context, trade_num: any = 0): number => {
       const t = open(ctx, trade_num);
-      return t ? ((ctx.close - t.price) * signed(ctx, t.qty)) / (t.price * t.qty) * 100 : NaN;
+      if (!t) return 0;
+      const exitFee = brokerFor(ctx).exitCommissionAt(ctx.close, t.qty);
+      const net = (ctx.close - t.price) * signed(ctx, t.qty) - (t.commission ?? 0) - exitFee;
+      return net / (t.price * t.qty + (t.commission ?? 0)) * 100;
     },
     /** When the open trade began, UNIX ms. */
     entry_time: (ctx: Context, trade_num: any = 0): number =>
@@ -116,10 +152,16 @@ export const strategy = {
     /** Entry commission paid on the open trade. */
     commission: (ctx: Context, trade_num: any = 0): number => {
       const t = open(ctx, trade_num);
-      return t ? t.commission : NaN;
+      return t ? t.commission : 0;
     },
-    /** The entry order's comment, which this engine does not record: na. */
-    entry_comment: (_ctx: Context, _trade_num: any = 0): any => NaN,
+    /**
+     * The entry order's `comment`, and the order id when it had none (TradingView probes
+     * vprobe-drawings-2026-12 tr_v5/tr_v6 and vprobe-drawings2-2026-12 cm_v5/cm_v6).
+     */
+    entry_comment: (ctx: Context, trade_num: any = 0): any => {
+      const t = open(ctx, trade_num);
+      return t ? t.comment || t.id : NaN;
+    },
   },
 
   closedtrades: {
@@ -158,16 +200,19 @@ export const strategy = {
       return t ? t.exitId ?? t.id : NaN;
     },
 
-    /** The comment of the order that closed the trade, or na when it had none. */
+    /**
+     * The comment of the order that closed the trade. Without one it is the exit's id, as on
+     * TradingView ("Close entry(s) order L"; "Margin call" for a margin call).
+     */
     exit_comment: (ctx: Context, trade_num: any = 0): any => {
       const t = closed(ctx, trade_num);
-      return t?.exitComment ? t.exitComment : NaN;
+      return t ? t.exitComment || (t.exitId ?? t.id) : NaN;
     },
 
     /** Commission paid on the trade's entry and exit, in the account currency. */
     commission: (ctx: Context, trade_num: any = 0): number => {
       const t = closed(ctx, trade_num);
-      return t ? t.commission ?? 0 : NaN;
+      return t ? t.commission ?? 0 : 0;
     },
 
     /** The bar index the closed trade was entered on. */
@@ -184,41 +229,47 @@ export const strategy = {
 
     /** The trade's REALISED profit, in the strategy's currency. */
     profit: (ctx: Context, trade_num: any = 0): number =>
-      closed(ctx, trade_num)?.pnl ?? NaN,
+      closed(ctx, trade_num)?.pnl ?? 0,
 
     /** The trade's size as a signed number: positive long, negative short. */
     size: (ctx: Context, trade_num: any = 0): number => {
       const t = closed(ctx, trade_num);
-      return t ? (t.direction === "short" ? -t.qty : t.qty) : NaN;
+      return t ? (t.direction === "short" ? -t.qty : t.qty) : 0;
     },
 
-    /** The largest adverse excursion while the trade was open, in money. */
+    /**
+     * The largest adverse excursion while the trade was open, in money. TradingView rounds the
+     * closed trade's figure to 10 significant digits (vprobe-drawings2-2026-12 tr_v6: 18800.46036).
+     */
     max_drawdown: (ctx: Context, trade_num: any = 0): number =>
-      closed(ctx, trade_num)?.drawdown ?? NaN,
-    /** The largest favourable excursion, in money. */
+      sig10(closed(ctx, trade_num)?.drawdown ?? (closed(ctx, trade_num) ? NaN : 0)),
+    /** The largest favourable excursion, in money (10 significant digits, as above). */
     max_runup: (ctx: Context, trade_num: any = 0): number =>
-      closed(ctx, trade_num)?.runup ?? NaN,
-    /** The drawdown as a percentage of the trade's entry value. */
+      sig10(closed(ctx, trade_num)?.runup ?? (closed(ctx, trade_num) ? NaN : 0)),
+    /** The drawdown as a percentage of the trade's entry value plus its entry commission. */
     max_drawdown_percent: (ctx: Context, trade_num: any = 0): number => {
       const t = closed(ctx, trade_num);
-      return t ? ((t.drawdown ?? NaN) / (t.entryPrice * t.qty)) * 100 : NaN;
+      return t ? t.drawdownPercent ?? NaN : 0;
     },
-    /** The run-up as a percentage of the trade's entry value. */
+    /** The run-up as a percentage of the trade's entry value plus its entry commission. */
     max_runup_percent: (ctx: Context, trade_num: any = 0): number => {
       const t = closed(ctx, trade_num);
-      return t ? ((t.runup ?? NaN) / (t.entryPrice * t.qty)) * 100 : NaN;
+      return t ? t.runupPercent ?? NaN : 0;
     },
-    /** The trade's result as a percentage of its entry value. */
+    /** The trade's net result as a percentage of its entry value plus its entry commission (b10 otpp, as opentrades). */
     profit_percent: (ctx: Context, trade_num: any = 0): number => {
       const t = closed(ctx, trade_num);
-      return t ? (t.pnl / (t.entryPrice * t.qty)) * 100 : NaN;
+      return t ? (t.pnl / (t.entryPrice * t.qty + (t.entryCommission ?? 0))) * 100 : 0;
     },
     /** When the trade opened and closed, UNIX ms. */
     entry_time: (ctx: Context, trade_num: any = 0): number =>
       closed(ctx, trade_num)?.entryTime ?? NaN,
     exit_time: (ctx: Context, trade_num: any = 0): number =>
       closed(ctx, trade_num)?.exitTime ?? NaN,
-    /** The entry order's comment, which this engine does not record: na. */
-    entry_comment: (_ctx: Context, _trade_num: any = 0): any => NaN,
+    /** The entry order's comment, or its id when it had none (TradingView's default). */
+    entry_comment: (ctx: Context, trade_num: any = 0): any => {
+      const t = closed(ctx, trade_num);
+      return t ? t.entryComment || (t.entryId ?? t.id) : NaN;
+    },
   },
 };

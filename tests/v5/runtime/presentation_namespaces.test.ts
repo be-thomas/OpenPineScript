@@ -261,8 +261,11 @@ describe("three of the five are v5-only", () => {
     expect(() => transpile('//@version=4\nstudy("t")\nx = session.ismarket\n')).not.toThrow();
   });
 
-  it("...and refused at v3", () => {
-    expect(() => transpile('//@version=3\nstudy("t")\nx = session.regular\n'))
+  it("...and refused at v3, except the two session types tickerid() takes", () => {
+    expect(() => transpile('//@version=3\nstudy("t")\nx = session.ismarket\n'))
       .toThrow(/'session' is not a namespace in Pine Script v3/);
+    // TradingView ran //@version=3 `tickerid(syminfo.prefix, ticker, session.regular)`
+    // (parity set 2026-12); flat `session` stays the input-type constant.
+    expect(() => transpile('//@version=3\nstudy("t")\nx = session.regular\n')).not.toThrow();
   });
 });

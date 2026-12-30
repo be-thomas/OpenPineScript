@@ -19,14 +19,15 @@
  */
 import type { PineVersion } from "../common/version";
 import { detectVersion } from "../common/version";
-import { V5ToJsVisitor, V5Options } from "../v5/ToJsVisitor";
+import { V5ToJsVisitor, V5Options, registerV6Libraries } from "../v5/ToJsVisitor";
 import type { StdlibEntry } from "../../runtime/v1/stdlib/metadata";
 import { V6_VIEW } from "../../runtime/v1/stdlib";
 import { parse as parseV6 } from "../../parser/v6";
 import { isStaticallyBool } from "../common/passes/ScopeAnalysis";
+import { isRule } from "../v1/ToJsVisitor";
 import {
   isStaticallyNumeric, numericTypeName, isLiteral, isNaLiteral, isUniqueConstant,
-  isStaticallySeries, isLiteralBelowOne, unwrap, ruleName,
+  isStaticallySeries, seriesMutated, isLiteralBelowOne, unwrap, ruleName,
   declaresStaticRequests, findRequestingFunctions, insideConditionalOrLoop,
   WHEN_REMOVED, TRANSP_REMOVED, isUniqueParam, SIMPLE_LENGTH_PARAMS,
 } from "./rules";
@@ -64,6 +65,35 @@ interface SourceLocated {
  * is re-escaped for JavaScript: a raw newline becomes `\n`, and a bare `"`
  * — legal inside `'''…'''` — becomes `\"`.
  */
+/** The operator a bool expression ends in (`>`, `==`, `and`, `or`, `not`), or null. */
+function boolOperatorOf(node: any): string | null {
+  let n = node;
+  for (;;) {
+    const name = n?.constructor?.name;
+    if (name === "Cmp_exprContext" && n.add_expr().length > 1) return n.getChild(1).getText();
+    if (name === "Eq_exprContext" && n.cmp_expr().length > 1) return n.getChild(1).getText();
+    if (name === "And_exprContext" && n.eq_expr().length > 1) return "and";
+    if (name === "Or_exprContext" && n.and_expr().length > 1) return "or";
+    if (name === "Unary_exprContext" && n.NOT?.()) return "not";
+    const kids = Array.from({ length: n?.getChildCount?.() ?? 0 }, (_, i) => n.getChild(i));
+    if (kids.length !== 1) return null;
+    n = kids[0];
+  }
+}
+
+/** `a[1]` where `a` is a bool: a history reference keeps its operand's type. */
+function isBoolHistory(node: any, booleans: ReadonlySet<string>): boolean {
+  let n = node;
+  for (;;) {
+    if (n?.constructor?.name === "Sqbr_exprContext") {
+      return Boolean(n.arith_expr?.(0)) && isStaticallyBool(n.atom(), booleans);
+    }
+    const kids = Array.from({ length: n?.getChildCount?.() ?? 0 }, (_, i) => n.getChild(i));
+    if (kids.length !== 1) return false;
+    n = kids[0];
+  }
+}
+
 export function unwrapMultilineString(text: string): string {
   const inner = text.slice(3, -3);
   let out = '"';
@@ -86,7 +116,8 @@ export function unwrapMultilineString(text: string): string {
         i += next === "\r" && inner[i + 2] === "\n" ? 2 : 1;
         continue;
       }
-      out += c + next;
+      // Only `\n \t \\ \" \'` are escapes in Pine: any other `\c` is the bare letter.
+      out += "nt\\\"'".includes(next) ? c + next : next;
       i++;
       continue;
     }
@@ -128,8 +159,7 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
       if (operand.getText() === "na") {
         throw this.err(
           ctx,
-          `cannot compare to 'na' with '==' or '!=' (it does not behave as ` +
-          `expected). Use the na(x) function instead.`
+          `Cannot compare a value to "na" directly. Use the "na()" function instead.(CE10187)`
         );
       }
     }
@@ -223,7 +253,7 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
   }
 
   /** `alias.NAME` — a constant an imported library exports. */
-  protected override emitFieldChain(text: string): string | null {
+  protected override emitFieldChain(text: string, ctx?: any): string | null {
     const dot = text.indexOf(".");
     if (dot > 0) {
       const alias = text.slice(0, dot);
@@ -232,7 +262,7 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
         return `${this.libraryNamespace(alias)}[${JSON.stringify(member)}]`;
       }
     }
-    return super.emitFieldChain(text);
+    return super.emitFieldChain(text, ctx);
   }
 
   // ── Multiline strings ─────────────────────────────────────────────────────
@@ -316,22 +346,6 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
   // COMPILE-TIME rule over a tree v5 already parses, which is why v6's grammar
   // is so small and this file is not.
 
-  /** The value of a block's last statement, or null. */
-  protected blockTail(block: any): any | null {
-    const lines = block?.fun_body_multiline?.()?.local_stmts_multiline?.()
-      ?.local_stmts_list?.()?.local_stmt_multiline?.();
-    const contents = lines?.[lines.length - 1]?.local_stmt_content?.();
-    return contents?.[contents.length - 1] ?? null;
-  }
-
-  /** The value an arm of a switch ends with, or null. */
-  protected caseTail(arm: any): any | null {
-    const block = arm.stmts_block?.();
-    if (block) return this.blockTail(block);
-    const contents = arm.local_stmt_singleline?.()?.local_stmt_content?.();
-    return contents?.[contents.length - 1] ?? null;
-  }
-
   /**
    * MG §"Explicit bool casting": "int and float values are no longer
    * implicitly cast to bool". A numeric value where a condition is required
@@ -350,12 +364,53 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
   override visitIf_expr(ctx: any): string {
     this.enforceBoolCondition(ctx.ternary_expr());
     this.enforceUniqueIfHasElse(ctx);
+    if (!this.isStatementPosition(ctx)) {
+      const tails: any[] = [];
+      for (let n = ctx; n; n = n.if_expr?.()) {
+        tails.push(this.blockTail(n.stmts_block(0)));
+        if (n.stmts_block().length > 1) { tails.push(this.blockTail(n.stmts_block(1))); break; }
+      }
+      this.enforceNoNaBoolBlocks(ctx, tails);
+    }
     return super.visitIf_expr(ctx);
   }
 
   override visitTernary_expr(ctx: any): string {
-    if (ctx.COND?.()) this.enforceBoolCondition(ctx.or_expr());
+    if (ctx.COND?.()) {
+      // `na` or a number as the condition: TradingView's text (vprobe-final3-2026-12), with a string-vs-number line after it.
+      const refused = this.ternaryConditionLines(ctx);
+      if (refused.length) this.enforceStringNumberTernary(ctx, refused);
+      this.enforceBoolCondition(ctx.or_expr());
+      this.enforceNoNaBoolBranch(ctx);
+    }
     return super.visitTernary_expr(ctx);
+  }
+
+  /**
+   * A bool cannot be na in v6: `close < open ? false : na` is refused at the `na` (TradingView captures
+   * vprobe-plots-2026-12 b1-out/09_fixnanb-v6, the squiggle is under the `na`; v4 and v5 compile it).
+   *
+   * The text is TradingView's (vprobe-plots2-2026-12 ce/b01..b16): arguments are numbered `expr0` (the condition),
+   * `expr1`, `expr2`; the argument's type is always "simple na"; the expected type is the other branch's, with a
+   * qualifier that follows it: a literal `true`/`false` takes the condition's ("const" under a literal condition,
+   * "input" under an `input.*` one, else "simple"), any other bool is "series". Two spaces precede "is expected".
+   */
+  protected enforceNoNaBoolBranch(ctx: any): void {
+    const [a, b] = [ctx.ternary_expr(0), ctx.ternary_expr(1)];
+    for (const [na, other] of [[a, b], [b, a]]) {
+      if (isNaLiteral(na) && isStaticallyBool(other, this.scopes.booleans)) {
+        const cond = ctx.or_expr().getText();
+        const literal = /^\(*(true|false)\)*$/.test(other.getText());
+        const qualifier = !literal ? "series"
+          : cond === "true" || cond === "false" ? "const"
+          : /^input(\.|\()/.test(cond) ? "input" : "simple";
+        throw this.err(
+          na,
+          `Cannot call "operator ?:" with argument "expr${na === a ? 1 : 2}"="na". ` +
+          `An argument of "simple na" type was used but a "${qualifier} bool"  is expected.`,
+        );
+      }
+    }
   }
 
   override visitUnary_expr(ctx: any): string {
@@ -435,13 +490,13 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
    */
   protected override ifFallthrough(ctx: any): string {
     const tail = this.blockTail(ctx.stmts_block(0));
-    return tail && isStaticallyBool(tail, this.scopes.booleans) ? "false" : super.ifFallthrough(ctx);
+    return tail && isStaticallyBool(tail, this.fallthroughBooleansAt(ctx)) ? "false" : super.ifFallthrough(ctx);
   }
 
   protected override switchFallthrough(ctx: any): string {
     for (const arm of ctx.switch_body().switch_case()) {
       const tail = this.caseTail(arm);
-      if (tail) return isStaticallyBool(tail, this.scopes.booleans) ? "false" : super.switchFallthrough(ctx);
+      if (tail) return isStaticallyBool(tail, this.fallthroughBooleansAt(ctx)) ? "false" : super.switchFallthrough(ctx);
     }
     return super.switchFallthrough(ctx);
   }
@@ -480,6 +535,7 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
     const subject = ctx.ternary_expr?.();
     if (!subject) for (const arm of arms) this.enforceBoolCondition(arm.ternary_expr());
 
+    if (!this.isStatementSwitch(ctx)) this.enforceNoNaBoolBlocks(ctx, arms.map((a: any) => this.caseTail(a)));
     const hasDefault = arms.some((a: any) => !a.ternary_expr());
     const firstTail = arms.map((a: any) => this.caseTail(a)).find(Boolean);
     if (!hasDefault && firstTail && isUniqueConstant(firstTail) && !this.isStatementSwitch(ctx)) {
@@ -491,6 +547,23 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
       );
     }
     return super.visitSwitch_expr(ctx);
+  }
+
+  /**
+   * An `if`/`switch` whose blocks return a bool and na: TradingView's CE10235 (vprobe-plots2-2026-12 ce/b10, b11).
+   * The types are listed in block order: a literal `true`/`false` is "literal bool", na is "simple na", any other
+   * bool "series bool".
+   */
+  protected enforceNoNaBoolBlocks(at: any, tails: any[]): void {
+    const booleans = this.fallthroughBooleansAt(at);
+    if (!tails.some(isNaLiteral) || !tails.some(t => t && isStaticallyBool(t, booleans))) return;
+    const type = (t: any): string => isNaLiteral(t) ? "simple na"
+      : /^\(*(true|false)\)*$/.test(t?.getText?.() ?? "") ? "literal bool" : "series bool";
+    throw this.err(
+      at,
+      `Return type of one of the "if" or "switch" blocks is not compatible with return type of other block(s) ` +
+      `(${tails.filter(Boolean).map(type).join("; ")})`,
+    );
   }
 
   /** Is this switch a statement whose value is discarded? */
@@ -508,12 +581,78 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
   override visitVar_def(ctx: any): string {
     const type = ctx.field_type?.()?.getText?.();
     if (type === "bool" && isNaLiteral(ctx.arith_expr())) {
+      // TradingView, vprobe-plots2-2026-12 ce/b07, b08 (`var` alike).
       throw this.err(
         ctx,
-        `a 'bool' cannot be 'na' in Pine Script v6 — declare it as true or false.`,
+        `Cannot assign a value of the "simple na" type to the "${ctx.id().getText()}" variable. ` +
+        `The variable is declared with the "const bool" type.`,
       );
     }
+    // An untyped `b = close > open` is a bool as well (vprobe-plots3-2026-12 ce/d6_*), at any scope.
+    const name = ctx.id().getText();
+    const isBool = type === "bool" || (!type && this.scopes.scopesOf.get(name)?.length === 1 && isStaticallyBool(ctx.arith_expr(), this.scopes.booleans));
+    const list = this.declaredTypes.get(name) ?? [];
+    list.push({ owner: this.scopeOwner(ctx), bool: isBool });
+    this.declaredTypes.set(name, list);
     return super.visitVar_def(ctx);
+  }
+
+  /** Each declaration of a name with the block (or `null` for script scope) that holds it, and whether it is a bool. */
+  private declaredTypes = new Map<string, Array<{ owner: any; bool: boolean }>>();
+
+  /** The innermost block or function that holds `node`, `null` at script scope. */
+  private scopeOwner(node: any): any {
+    for (let p = node.parent; p; p = p.parent) {
+      if (isRule(p, "Local_stmts_multilineContext") || isRule(p, "Fun_body_singlelineContext")
+          || isRule(p, "Fun_def_singlelineContext") || isRule(p, "Fun_def_multilineContext")) return p;
+    }
+    return null;
+  }
+
+  /**
+   * What `name` is where `from` reads it: "bool" or "other" from the nearest enclosing block that declares it, or from
+   * the parameters of the enclosing function; null when no scope up to the function's edge binds it (a script-scope
+   * name, or one the script never declares).
+   */
+  protected boolKindInScope(name: string, from: any, withScript = true): "bool" | "other" | null {
+    const decls = this.declaredTypes.get(name) ?? [];
+    for (let p = from.parent; ; p = p.parent) {
+      const mine = decls.filter(d => d.owner === (p ?? null));
+      if (mine.length && (p || withScript)) return mine.some(d => d.bool) ? "bool" : "other";
+      if (!p) return null;
+      if (isRule(p, "Fun_def_singlelineContext") || isRule(p, "Fun_def_multilineContext")) {
+        let params: string[] = [];
+        try { params = this.paramNames(p.fun_head()); } catch { /* no parameters */ }
+        return params.includes(name) ? "other" : null;
+      }
+    }
+  }
+
+  /** Is `name`, assigned at `from`, a bool declared in its own scope? */
+  protected isBoolInScope(name: string, from: any): boolean {
+    return this.boolKindInScope(name, from) === "bool";
+  }
+
+  /** `scopes.fallthroughBooleans` as seen from `from`: a parameter or local of the same name that is not a bool hides the script's bool. */
+  protected fallthroughBooleansAt(from: any): ReadonlySet<string> {
+    const all = this.scopes.fallthroughBooleans;
+    return { has: (n: string) => {
+      const kind = this.boolKindInScope(n, from, false);
+      return kind === null ? all.has(n) : kind === "bool";
+    } } as ReadonlySet<string>;
+  }
+
+  /** `b := na` on a `bool b`, typed or inferred from its initialiser: TradingView, vprobe-plots2-2026-12 ce/b14, vprobe-plots3-2026-12 ce/d6_*. */
+  override visitVar_assign(node: any): string {
+    const name = node.id?.().getText();
+    if (!node.compound_assign_op?.() && this.isBoolInScope(name, node) && isNaLiteral(node.arith_expr())) {
+      throw this.err(
+        node,
+        `Cannot assign a value of the "na" type to the "${name}" variable. ` +
+        `The variable is declared with the "bool" type.`,
+      );
+    }
+    return super.visitVar_assign(node);
   }
 
   /**
@@ -530,6 +669,17 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
           ctx,
           `cannot use the history-referencing operator '[]' on the literal ` +
           `'${atom.getText()}' in Pine Script v6.`,
+        );
+      }
+      // `(p.v)[1]` is as invalid as `p.v[1]`: TradingView shows a syntax error marker (b9_hfna_v6, vprobe-open-2026-12).
+      const inner: string | undefined = atom.LPAR?.() ? atom.arith_expr?.()?.getText?.() : undefined;
+      const innerRoot = inner !== undefined && /^[A-Za-z_]\w*(\.[A-Za-z_]\w*)+$/.test(inner) ? inner.slice(0, inner.indexOf(".")) : null;
+      if (innerRoot !== null && this.scopes.bound.has(innerRoot)
+          && !this.userTypes.has(innerRoot) && !this.userEnums.has(innerRoot) && !this.importAliases.has(innerRoot)) {
+        throw this.err(
+          ctx,
+          `syntax error: cannot use '[]' on the field '(${inner})' in Pine Script v6. ` +
+          `Reference the object's history instead: (${innerRoot}[…])${inner!.slice(innerRoot.length)}.`,
         );
       }
       const id = atom.id?.();
@@ -572,7 +722,7 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
     const endVal = this.visit(ctx.ternary_expr(0));
     this.loopDepth++;
     let rawBody: string;
-    try { rawBody = this.visit(ctx.stmts_block()); }
+    try { this.markLoopValueIf(ctx.stmts_block()); rawBody = this.visit(ctx.stmts_block()); }
     finally { this.loopDepth--; }
 
     const stepVal = ctx.FOR_STMT_BY() ? this.visit(ctx.ternary_expr(1)) : "1";
@@ -588,8 +738,14 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
       `${up} ? ${varName} <= ${e} : ${varName} >= ${e}; ` +
       `${varName} += (${up} ? ${st} : -${st}), ${e} = ${ef}())`;
 
+    // v6: "'step' in loop must be greater than zero." (TradingView RE10021, raised when the loop is reached
+    // with `by -1`: captures 8018730267, 0e59d97fbe, 290eb5f858 -- `for i = 3 to 2 by -1`). The direction
+    // comes from the bounds; a negative or zero step is an error. Only an explicit `by` is checked.
+    const stepCheck = ctx.FOR_STMT_BY()
+      ? `if (!((${stepVal}) > 0) && !Number.isNaN(Number(${stepVal}))) throw new Error("'step' in loop must be greater than zero.");\n  `
+      : "";
     const loop =
-      `const ${ef} = () => (${endVal});\n  let ${res} = NaN;\n  ${loopDef} {\n    ${safeBody}\n  }\n  return ${res};`;
+      `const ${ef} = () => (${endVal});\n  let ${res} = NaN;\n  ${stepCheck}${loopDef} {\n    ${safeBody}\n  }\n  return ${res};`;
     return `(() => {\n  ${loop}\n})()`;
   }
 
@@ -636,7 +792,97 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
 
   override visitFun_call(ctx: any): string {
     this.enforceV6CallRules(ctx);
+    // `color.new(na, transp)` with a literal `na` colour is na in v6 (na() true; a drawing gets no colour), while
+    // an na colour VARIABLE gives black at that transparency, as in v4 and v5 (_probes/r2d-2026-12 colna-v6,
+    // colna3-v6). Only the source tells the two apart.
+    if (ctx.id().getText() === "color.new" && !this.userFunctions.has("color.new") && !ctx.call_suffix?.()?.length) {
+      const colorArg = this.posArgs(ctx)[0] ?? this.kwArgs(ctx).find(k => k.name === "color")?.value;
+      if (colorArg && isNaLiteral(colorArg)) return this.visit(colorArg) as string;
+    }
+    if (ctx.id().getText() === "math.round" && !this.userFunctions.has("math.round") && !ctx.call_suffix?.()?.length) {
+      const folded = this.foldConstRound(ctx);
+      if (folded !== null) return folded;
+    }
     return super.visitFun_call(ctx);
+  }
+
+  /**
+   * `math.round(x, digits)` with both arguments constant is decided when the script compiles, on the decimal digits
+   * of x, half away from zero: `math.round(98975.7615, 3)` is 98975.762 and `math.round(43661.8975, 3)` 43661.898 in
+   * v6, while the same value from an input or a series rounds on its binary value at run time to 98975.761 and
+   * 43661.897, as every value does in v5 (probes _probes/r3a-2026-12 batch13 p8-g-round and batch15 p8-h-round2,
+   * v5 and v6). Null when an argument is not a constant this can evaluate.
+   */
+  protected foldConstRound(ctx: any): string | null {
+    let root: any = ctx;
+    while (root.parent) root = root.parent;
+    this.foldRoot = root;
+    const pos = this.posArgs(ctx), kw = this.kwArgs(ctx);
+    const xNode = pos[0] ?? kw.find(k => k.name === "number")?.value;
+    const pNode = pos[1] ?? kw.find(k => k.name === "precision")?.value;
+    if (!xNode || !pNode || pos.length + kw.length !== 2) return null;
+    const x = this.constNumber(xNode, 0), p = this.constNumber(pNode, 0);
+    if (x === null || p === null || !Number.isInteger(p) || p <= 0 || p > 15) return null;
+    const text = String(Math.abs(x));
+    if (/e/i.test(text)) return null;
+    // The rounded integer is divided by 1 / 10^-p, as at run time (math_round_binary_result_tv: 0.0001406 at 5
+    // places is 14 * 1e-5, one ulp above 0.00014, in v6 too).
+    const r = Math.sign(x) * Math.round(Number(`${text}e${p}`)) / (1 / Math.pow(10, -p));
+    return Number.isFinite(r) ? `(${r})` : null;
+  }
+
+  /** The value of a numeric constant expression: literals, + - * / and parentheses, and names bound once to one. */
+  protected constNumber(node: any, depth: number): number | null {
+    if (!node || depth > 8) return null;
+    const text: string = node.getText();
+    let ok = true;
+    const expr = text.replace(/[A-Za-z_]\w*/g, (name: string, at: number) => {
+      // An exponent's `e` belongs to its number.
+      if (/[0-9.]$/.test(text.slice(0, at)) && /^e[0-9+-]/i.test(text.slice(at))) return name;
+      const v = this.constBinding(name, depth);
+      if (v === null) { ok = false; return "0"; }
+      return `(${v})`;
+    });
+    if (!ok || !/^[-+*/().0-9eE]+$/.test(expr)) return null;
+    try {
+      const v = Function(`"use strict"; return (${expr});`)();
+      return typeof v === "number" && Number.isFinite(v) ? v : null;
+    } catch { return null; }
+  }
+
+  private foldRoot: any = null;
+
+  /**
+   * `a = 81798.15` at script scope, not `var`: its constant value. Folded only when nothing else in the script binds
+   * the name, in any form (a parameter, a loop or tuple variable, a declaration in any block or function, an
+   * assignment, a field, a function), so every read of it is that declaration.
+   */
+  protected constBinding(name: string, depth: number): number | null {
+    const top: any = this.foldRoot;
+    if (!top) return null;
+    const binders = new Set(["Var_defContext", "Var_defsContext", "Var_assignContext", "Fun_paramContext",
+      "Fun_headContext", "For_in_exprContext", "Ids_arrayContext", "Type_fieldContext", "Enum_fieldContext",
+      "Fun_def_singlelineContext", "Fun_def_multilineContext", "Import_stmtContext", "Type_def_stmtContext",
+      "Enum_def_stmtContext"]);
+    const bindings: any[] = [];
+    const walk = (n: any): void => {
+      if (!n || bindings.length > 1) return;
+      const c = n.getChildCount?.() ?? 0;
+      if (binders.has(n.constructor?.name)) {
+        for (let i = 0; i < c; i++) {
+          const ch = n.getChild(i);
+          if (ch?.constructor?.name === "IdContext" && ch.getText() === name) bindings.push(n);
+        }
+      }
+      for (let i = 0; i < c; i++) walk(n.getChild(i));
+    };
+    walk(top);
+    if (bindings.length !== 1) return null;
+    const def = bindings[0];
+    if (def.constructor?.name !== "Var_defContext" || this.scopeOwner(def) !== null) return null;
+    if (def.parent?.constructor?.name === "For_exprContext") return null;
+    if (/^(var|varip)\b/.test(def.getText())) return null;
+    return this.constNumber(def.arith_expr?.(), depth + 1);
   }
 
   /** The keyword arguments of a call, in order. */
@@ -721,35 +967,31 @@ export class V6ToJsVisitor extends V5ToJsVisitor {
       // one is not, since its type is only known at the call. The type text has no
       // spaces: `series bool` reads "seriesbool".
       const typedBool = typeof param === "string" && /^(?:series|simple|const|input)?bool$/.test(param);
-      const isBool = typedBool || (param === undefined && first && isStaticallyBool(first, this.scopes.booleans));
+      const history = first && param === undefined && isBoolHistory(first, this.scopes.booleans);
+      const isBool = typedBool || history || (param === undefined && first && isStaticallyBool(first, this.scopes.booleans));
       if (isBool) {
+        // TradingView, vprobe-plots2-2026-12 ce/b13 and vprobe-plots3-2026-12 ce/c6_*. A comparison or logical
+        // operator reads `call "operator >" (series bool)`, a history reference `call "operator SQBR" (series bool)`,
+        // a literal its text as "literal bool", a name itself. fixnan wants a "series float" `source`, na a
+        // "simple float" `x`, nz a "simple int" `source`.
+        const operator = history ? "SQBR" : boolOperatorOf(first);
+        const literal = /^(true|false)$/.test(first.getText());
+        const shown = operator ? `call "operator ${operator}" (series bool)` : first.getText();
+        const [argName, expected] = callee === "fixnan" ? ["source", "series float"]
+          : callee === "na" ? ["x", "simple float"] : ["source", "simple int"];
         throw this.err(
-          ctx,
-          `'${callee}()' does not accept a 'bool' in Pine Script v6 — a bool can no ` +
-          `longer be 'na'.`,
+          first,
+          `Cannot call "${callee}" with argument "${argName}"="${shown}". ` +
+          `An argument of "${literal ? "literal" : "series"} bool" type was used but a "${expected}"  is expected.`,
         );
       }
     }
 
-    // MG §"Mutable variables are always series": a variable reassigned with
-    // ':=' is "series", so passing it where "simple int" is required fails.
-    const simple = SIMPLE_LENGTH_PARAMS.get(callee);
-    if (simple) {
-      const pos = this.posArgs(ctx);
-      for (const [index, name] of simple) {
-        const arg = pos[index] ?? kw.find(a => a.name === name)?.value;
-        const n = arg && unwrap(arg);
-        // `mutated` is script scope: a parameter or local of the same name —
-        // `f(len) => ta.ema(close, len)` — is a different variable.
-        if (n && ruleName(n) === "IdContext" && this.scopes.mutated.has(n.getText())
-            && !this.scopes.functionScoped.has(n.getText())) {
-          throw this.err(
-            ctx,
-            `'${n.getText()}' is reassigned with ':=', which makes it "series" in ` +
-            `Pine Script v6, but '${callee}' requires a "simple int" ${name}.`,
-          );
-        }
-      }
-    }
+    // MG §"Mutable variables are always series": a variable reassigned with ':=' is "series", so passing it
+    // where "simple int" is required fails (enforceSimpleLength).
+    this.enforceSimpleLength(callee, ctx);
   }
 }
+
+// A v5 script importing a v6 library reads and compiles it as v6 (see V5ToJsVisitor.parseLibrary).
+registerV6Libraries({ parse: parseV6, create: (options) => new V6ToJsVisitor(options) });

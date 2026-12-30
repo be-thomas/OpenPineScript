@@ -102,7 +102,7 @@ describe("letToVar", () => {
 
   it("follows template literals through ${…}, and leaves $let and .let alone", () => {
     expect(letToVar('let a = `a${"`"}let`')).toBe('var a = `a${"`"}let`');
-    expect(letToVar('let b = `x${ (() => { let q = 1; return q })() }let`')).toBe('var b = `x${ (() => { var q = 1; return q })() }let`');
+    expect(letToVar('let b = `x${ (() => { let q = 1; return q })() }let`')).toBe('var b = `x${ (() => { let q = 1; return q })() }let`'); // nested: stays block-scoped (v4 f3038aa0)
     expect(letToVar('const $let = o.let; let $lib$let$f = 1; letter = 2')).toBe('const $let = o.let; var $lib$let$f = 1; letter = 2');
   });
 });

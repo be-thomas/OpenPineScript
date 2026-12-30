@@ -53,6 +53,14 @@ export const syminfo = {
      * @getter
      */
     current_contract: (ctx: Context): any => ctx.currentContract ?? NaN,
+
+    /**
+     * Undocumented: the symbol's CFTC code, na when it has none. TradingView's
+     * own LibraryCOT/6 `getCFTCCode()` reads it ("usable in scripts, but is not
+     * shown in the manual"). Host-declared; na on a crypto pair.
+     * @getter
+     */
+    cftc_code: (ctx: Context): any => ctx.cftcCode ?? NaN,
 };
 
 export const timeframe = {

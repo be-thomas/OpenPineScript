@@ -1,6 +1,7 @@
-import { specSeconds, periodEnd as resolutionEnd } from "../timeframes";
+import { specSeconds, periodEnd as resolutionEnd, periodStart, periodStep } from "../timeframes";
 import { Context } from "../context";
-import { utcFromZoned, zonedFields } from "../zones";
+import { utcFromZoned, zonedFields, isValidZone, zoneErrorMessage } from "../zones";
+import { PineRuntimeError } from "./errors";
 
 /**
  * time.ts - Pine Script v2 Time Functions and Variables
@@ -185,6 +186,7 @@ export function timestamp(
     // the first argument and the zone is the exchange's.
     const zoned = typeof first === "string";
     const zone = zoned ? String(first) : ctx.timezone;
+    if (zoned && !isValidZone(zone)) throw new PineRuntimeError(zoneErrorMessage(zone, "timestamp"), ctx?.currentBarIndex ?? 0);
     const f = zoned
         ? [year, month, day, hour, minute, second]
         : [timezone, year, month, day, hour, minute];
@@ -262,6 +264,9 @@ function calendar(ctx: Context, field: keyof typeof parts, time: any, timezone: 
 
     const zone = u(timezone);
     const named = zone === undefined || zone === null ? ctx?.timezone : String(zone);
+    if (named !== ctx?.timezone && !isValidZone(named)) {
+        throw new PineRuntimeError(zoneErrorMessage(named, field), ctx?.currentBarIndex ?? 0);
+    }
     return parts[field](zonedFields(at, named));
 }
 
@@ -352,9 +357,14 @@ export function weekofyear(ctx: Context, time?: any, timezone?: any): number {
  * A range whose end is not after its start (e.g. "2100-0400") wraps midnight
  * and is treated as two ranges.
  */
-function parseSession(spec: string): { ranges: Array<[number, number]>; days: Set<number> | null; wrapStarts: Set<number> } {
+function parseSession(spec: string): {
+    ranges: Array<[number, number]>; days: Set<number> | null; wrapStarts: Set<number>;
+    /** Per range: the session's open minute, and whether it is the evening or the post-midnight part of an overnight one. */
+    kinds: Array<{ open: number; wrap: "evening" | "morning" | null }>;
+} {
     const [rangePart, dayPart] = String(spec).split(":");
     const ranges: Array<[number, number]> = [];
+    const kinds: Array<{ open: number; wrap: "evening" | "morning" | null }> = [];
     // Starts of ranges that wrap midnight: the evening part belongs to the NEXT day's session.
     const wrapStarts = new Set<number>();
 
@@ -367,8 +377,12 @@ function parseSession(spec: string): { ranges: Array<[number, number]>; days: Se
         };
         const start = toMin(m[1]);
         const end = toMin(m[2]);
-        if (end > start) ranges.push([start, end]);
-        else { ranges.push([start, 1440], [0, end]); wrapStarts.add(start); } // wraps midnight
+        if (end > start) { ranges.push([start, end]); kinds.push({ open: start, wrap: null }); }
+        else if (start === 0 && end === 0) { ranges.push([0, 1440]); kinds.push({ open: 0, wrap: null }); } // "0000-0000": all day
+        else {
+            ranges.push([start, 1440], [0, end]); wrapStarts.add(start); // wraps midnight
+            kinds.push({ open: start, wrap: "evening" }, { open: start, wrap: "morning" });
+        }
     }
 
     // No day list: every day for ONE range, Monday to Friday for a comma list. TradingView (probe r6 p3, v6,
@@ -379,7 +393,7 @@ function parseSession(spec: string): { ranges: Array<[number, number]>; days: Se
     const days = dayPart
         ? new Set(dayPart.trim().split("").map(Number).filter(n => n >= 1 && n <= 7))
         : chunks > 1 ? new Set([2, 3, 4, 5, 6]) : null;
-    return { ranges, days, wrapStarts };
+    return { ranges, days, wrapStarts, kinds };
 }
 
 /**
@@ -420,6 +434,14 @@ export function time(
     ctx: any, _resolution?: any, session?: any,
     timezone?: any, bars_back?: any, timeframe_bars_back?: any,
 ): number {
+    return timeOf(ctx, "time", _resolution, session, timezone, bars_back, timeframe_bars_back);
+}
+
+/** `time()`, for the function `fn` that was called (`time_close` reads its open here, and names itself in errors). */
+function timeOf(
+    ctx: any, fn: string, _resolution?: any, session?: any,
+    timezone?: any, bars_back?: any, timeframe_bars_back?: any,
+): number {
     const unwrap = (x: any) => (x != null && typeof x.valueOf === "function" ? x.valueOf() : x);
     // TradingView's order is (timeframe, session, timezone, bars_back,
     // timeframe_bars_back), and the last must stay last: put third, a v5
@@ -428,6 +450,47 @@ export function time(
     // `bars_back` arrived in v5; earlier versions record it the same way.
     if ((ctx?.profile?.version ?? 1) < 5 && ctx?.keywordArguments?.has?.("bars_back")) {
         ctx.droppedArguments?.add?.("time(bars_back)");
+    }
+    // The overload `time(timeframe, bars_back, timeframe_bars_back)`: a NUMBER in `session`'s slot is
+    // `bars_back` (a session is a string). jason5480/chrono_utils predicts the next bar with
+    // `time(timeframe.period, -1 * offset_forward)`; read as a session it returned the current bar,
+    // every date-window check failed and its three users never traded.
+    if ((ctx?.profile?.version ?? 1) >= 5 && bars_back == null) {
+        const s0 = unwrap(session);
+        if (typeof s0 === "number" && Number.isFinite(s0)) {
+            bars_back = s0; session = undefined;
+            const z0 = unwrap(timezone);
+            if (typeof z0 === "number" && timeframe_bars_back == null) { timeframe_bars_back = z0; timezone = undefined; }
+        }
+    }
+    // The overload `time(timeframe, session, bars_back, timeframe_bars_back)`: a NUMBER in `timezone`'s slot
+    // is `bars_back` (a zone is a string). TradingView probe fx1-2026-12/e3-tbb (v5, v6; BINANCE:BTCUSDT 1h):
+    // time("", "", -1) - time is 60 minutes on every bar, time("", "", 1) - time is -60, and
+    // time("240", "", -1) is the 4h period holding the NEXT bar. v4 rejects a number there at compile time.
+    // `na` in the `timezone` slot is no bar offset. TradingView probe fx12r-2026-12 (BINANCE:BTCUSDT 1h, D and E):
+    // time(timeframe.period, "", na) and time("240", "0930-1600", na) raise RE10134 on bar 0 in v5 and v6, and so
+    // does time("240", "", na, 1) in v6; in v5 that one is time("240", "", 1) on every bar (the na zone is the default).
+    // time_close the same (probe F), naming itself.
+    if ((ctx?.profile?.version ?? 1) >= 5) {
+        const z0 = unwrap(timezone);
+        if (typeof z0 === "number" && Number.isNaN(z0)) {
+            const b0 = unwrap(bars_back);
+            if ((ctx?.profile?.version ?? 1) === 5 && typeof b0 === "number" && Number.isFinite(b0)) timezone = undefined;
+            else {
+                const s = unwrap(session);
+                throw new PineRuntimeError(
+                    `Incorrect value of the \`session\` parameter in the \`${fn}()\` function: "${s == null || (typeof s === "number" && Number.isNaN(s)) ? "" : String(s)}".`,
+                    ctx?.currentBarIndex ?? 0);
+            }
+        }
+    }
+    if ((ctx?.profile?.version ?? 1) >= 5) {
+        const z1 = unwrap(timezone);
+        if (typeof z1 === "number" && Number.isFinite(z1)) {
+            const b1 = unwrap(bars_back);
+            if (typeof b1 === "number" && timeframe_bars_back == null) timeframe_bars_back = b1;
+            if (bars_back == null || typeof b1 === "number") { bars_back = z1; timezone = undefined; }
+        }
     }
 
     // `bars_back` (v5): "the timestamp from the bar N bars back", or for a
@@ -442,17 +505,60 @@ export function time(
     const written = _resolution == null ? "" : String(unwrap(_resolution) ?? "");
     const spec = written.trim() === "" ? chart : written;
 
-    if (_resolution != null && alignsHere(ctx, barTime, spec, chart)) {
+    // An explicit `timezone` makes the periods those of that zone's wall clock, for every unit
+    // (TradingView probes vprobe-drawings-2026-12 tz2_v5/v6 and vprobe-drawings2-2026-12 tmz: at a
+    // 22:00Z bar, time("60", "", "GMT+0530") is 21:30Z, "240" 18:30Z, and "W" in GMT+8 Monday 00:00
+    // there, 12-20T16:00Z). From v4 on a zone that does not exist raises RE10133 even with no session.
+    const zoneGiven = unwrap(timezone);
+    const periodZone = zoneGiven != null && zoneGiven !== "" ? String(zoneGiven) : undefined;
+    if (periodZone !== undefined && (ctx?.profile?.version ?? 1) >= 4
+        && periodZone !== ctx?.timezone && !isValidZone(periodZone)) {
+        throw new PineRuntimeError(zoneErrorMessage(periodZone, "time"), ctx?.currentBarIndex ?? 0);
+    }
+    // Whether a span under a day restarts at 00:00 (of the zone, when one is given): only on a symbol that runs around the clock.
+    const clock = ctx?.runsAroundTheClock?.() ?? true;
+    const zonedPeriods = periodZone !== undefined && (ctx?.profile?.version ?? 1) >= 4;
+
+    const anchored = _resolution != null && !zonedPeriods && !clock && !sessionGiven(session)
+        ? sessionBucketStart(ctx, barTime, spec, chart) : NaN;
+    if (Number.isFinite(anchored)) {
+        t = anchored;
+    } else if (_resolution != null && alignsHere(ctx, barTime, spec, chart, zonedPeriods)) {
         // An unparseable timeframe — "1T", a range chart — leaves the bar's
         // time as it is. It never turns a valid time into na.
-        const aligned = resolutionStart(t, spec);
-        if (Number.isFinite(aligned)) t = aligned;
+        if (zonedPeriods) {
+            const wall = resolutionStart(zonedFields(barTime, periodZone), spec, clock);
+            if (Number.isFinite(wall)) {
+                const f = new Date(wall);
+                t = utcFromZoned(f.getUTCFullYear(), f.getUTCMonth() + 1, f.getUTCDate(),
+                    f.getUTCHours(), f.getUTCMinutes(), f.getUTCSeconds(), periodZone);
+                // A wall-clock time that occurs twice (the hour the clocks go back) is read as its first
+                // occurrence: for a span under a day the period holding the bar is the one that starts at
+                // or after that, so the bar of the second occurrence opens its own period (TradingView
+                // capture, a 1h chart: time("60", session, "America/New_York") at 2026-11-01T06:00Z is that bar).
+                const span = specSeconds(spec) * 1000;
+                if (span > 0 && span < 86400000 && t + span <= barTime) t += Math.floor((barTime - t) / span) * span;
+            }
+        } else {
+            const aligned = resolutionStart(t, spec, clock);
+            if (Number.isFinite(aligned)) t = aligned;
+        }
     }
 
     // v6, October 2025: `timeframe_bars_back` — "the bar offset on the
     // `timeframe` argument's timeframe". It steps from the aligned start.
     if (timeframe_bars_back != null) {
-        t = stepTimeframeBars(t, spec, Number(unwrap(timeframe_bars_back)));
+        const steps = Number(unwrap(timeframe_bars_back));
+        if (zonedPeriods && _resolution != null) {
+            // The periods of the zone's wall clock, as above.
+            const wall = stepTimeframeBars(zonedFields(barTime, periodZone), spec, steps, clock);
+            if (!Number.isFinite(wall)) return NaN;
+            const f = new Date(wall);
+            t = utcFromZoned(f.getUTCFullYear(), f.getUTCMonth() + 1, f.getUTCDate(),
+                f.getUTCHours(), f.getUTCMinutes(), f.getUTCSeconds(), periodZone);
+        } else {
+            t = stepTimeframeBars(barTime, spec, steps, clock);
+        }
         if (!Number.isFinite(t)) return NaN;
     }
 
@@ -472,25 +578,192 @@ export function time(
     // read on the wall clock of `timezone` (else the exchange's).
     const zoneArg = unwrap(timezone);
     const zone = zoneArg == null || zoneArg === "" ? ctx?.timezone : String(zoneArg);
+    if (zone !== ctx?.timezone && !isValidZone(zone)) {
+        throw new PineRuntimeError(zoneErrorMessage(zone, "time"), ctx?.currentBarIndex ?? 0);
+    }
     const d = new Date(zonedFields(barTime, zone));
     const minuteOfDay = d.getUTCHours() * 60 + d.getUTCMinutes();
 
-    const range = ranges.find(([a, b]) => minuteOfDay >= a && minuteOfDay < b);
-    if (!range) return NaN;
+    let rangeAt = ranges.findIndex(([a, b]) => minuteOfDay >= a && minuteOfDay < b);
     // Pine: 1 = Sunday. The evening part of an overnight session ("2300-0800") opens the NEXT day's session:
     // Sunday 23:00 trades in Monday's, Friday 23:00 in Saturday's. TradingView, Simple SMA Strategy Backtest
     // Part 5 (v4, "2300-0800", Monday-Friday by default): it enters at Monday 00:00 from a Sunday 23:00 session.
-    const sessionDay = range[1] === 1440 && parsed.wrapStarts.has(range[0]) ? (d.getUTCDay() + 1) % 7 : d.getUTCDay();
-    if (days && !days.has(sessionDay + 1)) return NaN;
+    const wallDay = rangeAt >= 0 && parsed.kinds[rangeAt].wrap === "evening" ? (d.getUTCDay() + 1) % 7 : d.getUTCDay();
+    let inSession = rangeAt >= 0 && !(days && !days.has(wallDay + 1));
+    // Within two days of a daylight-saving change the wall clock is not enough: the session is a span of instants.
+    // A daily timeframe reads a close in the changing hour with the old offset (see dstSessionMembership).
+    const specSec = _resolution != null && timeframe_bars_back == null ? specSeconds(spec) : NaN;
+    const dailySpec = specSec >= 86400 && specSec < 7 * 86400;
+    const nearChange = dstSessionMembership(parsed, days, zone, barTime, d, dailySpec);
+    if (nearChange) { rangeAt = nearChange.rangeAt; inSession = nearChange.inSession; }
+    const openNearChange = nearChange?.start;
+    const range = rangeAt < 0 ? undefined : ranges[rangeAt];
+    const kind = rangeAt < 0 ? undefined : parsed.kinds[rangeAt];
+
+    // W / M with a session on an intraday chart: the open of the first session of the current week or month,
+    // on EVERY bar (vprobe-open2 tw_v1..v6).
+    const periodUnit = _resolution == null || timeframe_bars_back != null || specSeconds(chart) >= 86400
+        ? null : /^\d*([WM])$/i.exec(spec.trim().replace(/\s+/g, ""));
+    if (periodUnit) {
+        const dayMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+        // An in-session bar counts toward its session's trading day, which for an overnight session is the day it ends.
+        const effective = inSession && kind?.wrap === "evening" ? dayMs + 86_400_000 : dayMs;
+        return periodSessionOpen(parsed, days, zone, barTime, effective, spec.trim());
+    }
+
+    if (!inSession) return NaN;
     // An intraday timeframe's buckets are anchored at the session's start, not on the clock grid
     // (TradingView probe t04, BINANCE:BTCUSDT 1h, 0930-1600 New York: the 10:00 bar is 09:30,
     // the 15:00 bar 14:30; with "30" the 10:00 bar is 10:00).
-    const spanMin = _resolution == null || timeframe_bars_back != null ? NaN : specSeconds(spec) / 60;
+    const spanMin = specSec / 60;
+    // The buckets run in elapsed time from the session's open instant: the morning part of an overnight session
+    // counts from the previous evening's open, and a daylight-saving night is not a wall-clock hour longer or
+    // shorter (probes _probes/r3a-2026-12/p12b, v4-v6: time("240", "1700-0200", "America/New_York") is 21:00Z on
+    // the 21:00Z bar, 01:00Z on 01:00Z to 04:00Z and 05:00Z on 05:00Z; "2000-0400" over 2026-11-01 is 04:00Z on the
+    // 06:00Z and 07:00Z bars, 08:00Z on 08:00Z).
     if (spanMin > 0 && spanMin < 1440) {
-        const offset = (minuteOfDay - range[0]) % spanMin;
-        if (offset !== 0) return barTime - offset * 60_000 - (barTime % 60_000);
+        const openDay = kind?.wrap === "morning" ? -1 : 0;
+        const openMin = kind?.wrap === "morning" ? kind.open : range[0];
+        // Away from a daylight-saving change (no `nearChange`) the offset is one from the open to the bar, so the
+        // elapsed minutes are the wall clock's (the fallback below), without reading the open in the zone.
+        const openAt = !nearChange ? NaN
+            : openNearChange ?? utcFromZoned(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate() + openDay, Math.floor(openMin / 60), openMin % 60, 0, zone);
+        const since = Number.isFinite(openAt) && openAt <= barTime ? Math.floor((barTime - openAt) / 60_000)
+            : (kind?.wrap === "morning" ? minuteOfDay + 1440 - openMin : minuteOfDay - range[0]);
+        const offset = since % spanMin;
+        return barTime - offset * 60_000 - (barTime % 60_000);
+    }
+    // A daily timeframe with a session on an intraday chart is that day's session open (TradingView,
+    // vprobe-open-2026-12 or_v1..v6: time('D', '0930-1100') on the 10:00 1h bar is 09:30).
+    if (spanMin === 1440 && specSeconds(chart) < 86400) {
+        // An overnight session counts toward the day it ends and returns its OPEN: Tue 07:00 is Mon 17:00's
+        // session (vprobe-open2 tw_v1..v6).
+        if (kind?.wrap === "morning") {
+            return utcFromZoned(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate() - 1, Math.floor(kind.open / 60), kind.open % 60, 0, zone);
+        }
+        // The open on the wall clock, read in the zone: on a daylight-saving day the bar's own offset is not the
+        // open's (probes _probes/r3a-2026-12/p12, v5 and v6: time("D", "0000-2359", "America/New_York") is
+        // 2026-11-01T04:00Z all that day, 2026-03-08T05:00Z).
+        return utcFromZoned(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), Math.floor(range![0] / 60), range![0] % 60, 0, zone);
     }
     return t;
+}
+
+/**
+ * Session membership on the days around a daylight-saving change, as TradingView decides it; null elsewhere.
+ *
+ * Each trading day's session is the span of instants [S, E): its open on the wall clock of `zone` (the day before,
+ * for an overnight session) and its close on the trading day. A wall time the clocks repeat (01:30 in November)
+ * is its first occurrence, one they skip (02:30 in March) is read with the new offset. A close inside the hour
+ * the old offset never reaches (02:00 to 02:59 local, in either direction) is read with the new offset, and the
+ * open is then that close minus the wall-clock length. TradingView, BINANCE:BTCUSDT 1h, America/New_York and
+ * America/Chicago (probes dev-docs/tv-parity/_probes/r3a-2026-12/p12, v3-v6, 2025-11-02, 2026-03-08, 2026-11-01):
+ * "1700-0200" on 2026-11-01 is 22:00Z to 07:00Z (not 21:00Z), "0000-0200" 05:00Z to 07:00Z, "2000-0200" 01:00Z to
+ * 07:00Z, while "1700-0300" is 21:00Z to 08:00Z and "0100-0300" 05:00Z to 08:00Z; on 2026-03-08 "1700-0200" is
+ * 21:00Z to 06:00Z and "0200-0500" 06:00Z to 09:00Z.
+ */
+function dstSessionMembership(
+    parsed: ReturnType<typeof parseSession>, days: Set<number> | null, zone: string | undefined,
+    barTime: number, wall: Date, daily = false,
+): { rangeAt: number; inSession: boolean; start?: number } | null {
+    const DAY = 86_400_000;
+    // Checked before any closure below is made: this runs per bar and per call, and is null on nearly every bar.
+    if (!Number.isFinite(zonedFields(barTime, zone))
+        || zonedFields(barTime - 2 * DAY, zone) - (barTime - 2 * DAY) === zonedFields(barTime + 2 * DAY, zone) - (barTime + 2 * DAY)) return null;
+    const offsetAt = (t: number): number => zonedFields(t, zone) - t;
+    const before = (naive: number) => offsetAt(naive - 1.5 * DAY), after = (naive: number) => offsetAt(naive + 1.5 * DAY);
+    const toUtc = (naive: number): number => {
+        const oB = before(naive), oA = after(naive);
+        if (oB === oA) return naive - oB;
+        const tA = naive - oB, tB = naive - oA;
+        if (offsetAt(tA) === oB) return tA; // the first occurrence of a repeated time
+        return tB; // a time after the change, or a skipped one: the new offset
+    };
+    // A close the clocks repeat is its second occurrence, unless it is the first minute repeated: "1700-0100" over
+    // 2026-11-01 ends at 05:00Z (probes p12, v3-v6).
+    const repeated = (naive: number): boolean => {
+        const oB = before(naive), oA = after(naive);
+        return oB !== oA && offsetAt(naive - oA) === oA && offsetAt(naive - oB) === oB;
+    };
+    const toUtcLate = (naive: number): number =>
+        repeated(naive) && repeated(naive - 60_000) ? naive - after(naive) : toUtc(naive);
+    // The close is in the hour the old offset never reaches.
+    const closeAtChange = (naive: number): boolean => {
+        const oB = before(naive), oA = after(naive);
+        if (oB === oA) return false;
+        const tA = naive - oB;
+        return offsetAt(tA) !== oB && offsetAt(tA - Math.abs(oA - oB)) === oB;
+    };
+    const { ranges, kinds } = parsed;
+    const wallMidnight = Date.UTC(wall.getUTCFullYear(), wall.getUTCMonth(), wall.getUTCDate());
+    const minuteOfDay = wall.getUTCHours() * 60 + wall.getUTCMinutes();
+    for (let i = 0; i < kinds.length; i++) {
+        const k = kinds[i];
+        if (k.wrap === "morning") continue;
+        const overnight = k.wrap === "evening";
+        const open = ranges[i][0], close = overnight ? ranges[i + 1][1] : ranges[i][1];
+        for (const shift of [-1, 0, 1]) {
+            const day = wallMidnight + shift * DAY; // the trading day: the session's close is on it
+            const naiveOpen = day + open * 60_000 - (overnight ? DAY : 0), naiveClose = day + close * 60_000;
+            // time("D", session) keeps the old offset for such a close and its open as written (probes p12b, v4-v6:
+            // "1700-0200" over 2026-11-01 is 21:00Z to 06:00Z, "0000-0200" 04:00Z to 06:00Z, Chicago's 22:00Z to 07:00Z).
+            const changing = closeAtChange(naiveClose);
+            // Intraday, only a close AT the change (02:00, the minute before it is not in that hour) moves the open
+            // to close minus length; a later one (02:12, 02:30) keeps the open as written, and a close the clocks
+            // repeat (01:30, 01:45; not 01:00) is its second occurrence (probes p12c, v4-v6, 2026-11-01: "0112-0212" is 05:12Z
+            // to 07:12Z, "0030-0230" 04:30Z to 07:30Z, "0045-0145" 04:45Z to 06:45Z, "2330-0130" 03:30Z to 06:30Z,
+            // while "0000-0200" stays 05:00Z to 07:00Z and "0100-0200" 06:00Z to 07:00Z).
+            const atChange = changing && !closeAtChange(naiveClose - 60_000);
+            const end = changing && daily ? naiveClose - before(naiveClose) : daily ? toUtc(naiveClose) : toUtcLate(naiveClose);
+            const start = atChange && !daily ? end - (naiveClose - naiveOpen) : toUtc(naiveOpen);
+            if (barTime < start || barTime >= end) continue;
+            const weekday = new Date(day).getUTCDay();
+            const at = overnight ? (minuteOfDay >= open ? i : i + 1) : i;
+            return { rangeAt: at, inSession: !(days && !days.has(weekday + 1)), start };
+        }
+    }
+    return { rangeAt: -1, inSession: false };
+}
+
+/**
+ * `time("W" | "M", session)` on an intraday chart: the open of the first session of the current week or month,
+ * held across the bars before the next period's first session has started, never na (TradingView,
+ * vprobe-open2-2026-12 tw_v1..v6). `effective` is the wall-clock midnight of the bar's trading day. A session
+ * belongs to the day it ends; `days` is the trading-day mask (1 = Sunday).
+ */
+function periodSessionOpen(
+    parsed: ReturnType<typeof parseSession>, days: Set<number> | null, zone: string | undefined,
+    barTime: number, effective: number, spec: string,
+): number {
+    const DAY = 86_400_000;
+    const monthly = /M$/i.test(spec);
+    const count = parseInt(/^\d*/.exec(spec)![0] || "1", 10) || 1;
+    const shift = (start: number, n: number): number => {
+        if (!monthly) return start + n * count * 7 * DAY;
+        const m = new Date(start);
+        return Date.UTC(m.getUTCFullYear(), m.getUTCMonth() + n * count, 1);
+    };
+    // The first session whose trading day lies in the period starting at `start`, as an instant; NaN if none.
+    const firstOpen = (start: number): number => {
+        const end = shift(start, 1);
+        for (let day = start; day < end; day += DAY) {
+            if (days && !days.has(new Date(day).getUTCDay() + 1)) continue;
+            let open = Infinity;
+            for (const kind of parsed.kinds) {
+                const date = new Date(day + (kind.wrap ? -DAY : 0));
+                open = Math.min(open, utcFromZoned(
+                    date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate(), Math.floor(kind.open / 60), kind.open % 60, 0, zone));
+            }
+            if (Number.isFinite(open)) return open;
+        }
+        return NaN;
+    };
+    const start = resolutionStart(effective, spec);
+    if (!Number.isFinite(start)) return NaN;
+    const open = firstOpen(start);
+    // The new period's first session has not started yet: the previous period's value is still the answer.
+    if (open <= barTime) return open;
+    return firstOpen(shift(start, -1));
 }
 
 /**
@@ -511,7 +784,7 @@ function barsBack(ctx: any, bars_back: any): number {
         return typeof at === "number" ? at : NaN;
     }
     let t = now;
-    for (let i = 0; i < -n && Number.isFinite(t); i++) t = resolutionEnd(t, String(ctx?.resolution ?? ""));
+    for (let i = 0; i < -n && Number.isFinite(t); i++) t = resolutionEnd(t, String(ctx?.resolution ?? ""), ctx?.runsAroundTheClock?.() ?? true);
     return t;
 }
 
@@ -533,84 +806,142 @@ function barsBack(ctx: any, bars_back: any): number {
  * Anywhere else this engine keeps its earlier answer, the bar's own time,
  * rather than guess at an exchange's session anchor it is not told.
  */
-function alignsHere(ctx: any, barTime: number, spec: string, chart: string): boolean {
-    if (!ctx?.profile?.defaults?.alignsTimeframe) return false;
+function alignsHere(ctx: any, barTime: number, spec: string, chart: string, zoned = false): boolean {
+    // An explicit zone shifts the periods of the chart's own timeframe too, in every version that has the argument.
+    if (!zoned && !ctx?.profile?.defaults?.alignsTimeframe) return false;
     const want = specSeconds(spec), have = specSeconds(chart);
-    if (!(want > have)) return false;
+    if (zoned ? !(want >= have) : !(want > have)) return false;
     const tz = String(ctx?.timezone ?? "UTC").toUpperCase();
     if (tz !== "UTC" && tz !== "ETC/UTC" && tz !== "GMT" && tz !== "ETC/GMT") return false;
     return resolutionStart(barTime, chart) === barTime;
 }
 
 
-/**
- * The opening time of the `spec`-timeframe period containing `t`.
- *
- * UTC-anchored, as everything in this file is: minutes and seconds count from
- * the epoch, days from UTC midnight, weeks from Monday, months from the 1st.
- * TradingView anchors intraday periods to the SESSION start instead, which
- * agrees with this for any period that divides an hour and for a session
- * opening on the hour — and differs, for example, for "240" on a 09:30 open.
- */
-function resolutionStart(t: number, resolution: string): number {
-    const spec = String(resolution ?? "").trim().toUpperCase();
-    const m = /^(\d*)([SDWM]?)$/.exec(spec);
-    if (!m) return NaN;
-    const count = m[1] === "" ? 1 : parseInt(m[1], 10);
-    const unit = m[2];
-    if (!Number.isFinite(count) || count <= 0) return NaN;
+/** Was a session argument written (a non-empty string)? */
+function sessionGiven(session: any): boolean {
+    const s = session != null && typeof session.valueOf === "function" ? session.valueOf() : session;
+    return typeof s === "string" && s.trim() !== "";
+}
 
-    if (unit === "" || unit === "S") {
-        const span = count * (unit === "S" ? 1_000 : 60_000);
-        return Math.floor(t / span) * span;
+/**
+ * `time(spec)` on a symbol with a session (one that does not run around the clock): the start of the
+ * `spec` period holding `barTime`, where the periods of a trading day start at its session's open.
+ * TradingView probe r4e8-2026-12/b2 (CME_MINI:ES1! 1h, session "1700-1600" America/Chicago, v1-v6 alike):
+ * time("240") is 23:00, 03:00, 07:00, 11:00, 15:00, 19:00 UTC in winter (22:00, 02:00 ... in summer), the
+ * last one short (19:00 to the 22:00 close); "120" and "180" step from the open the same way; time("D") is
+ * the open of the trading day, 17:00 Chicago the evening before. A timeframe that is not above the chart's,
+ * one over a day, a session with no hours, or a bar outside the session: NaN, and the caller keeps its rule.
+ */
+function sessionBucketStart(ctx: any, barTime: number, spec: string, chart: string): number {
+    if (!ctx?.profile?.defaults?.alignsTimeframe) return NaN;
+    if (!/^\d+$/.test(chart.trim())) return NaN;
+    const daily = /^1?D$/i.test(spec.trim());
+    if (!daily && !/^\d+$/.test(spec.trim())) return NaN;
+    const want = specSeconds(spec), have = specSeconds(chart);
+    if (!(want > have)) return NaN;
+    const root = ctx?.main ?? ctx;
+    const open = sessionOpenAtOrBefore(String(root?.sessionSpec ?? ""), root?.timezone, barTime);
+    if (!Number.isFinite(open)) return NaN;
+    const close = sessionCloseAfter(String(root?.sessionSpec ?? ""), root?.timezone, open);
+    if (!(barTime < close)) return NaN;
+    if (daily) return open;
+    // The periods count the day's trading time, not the clock: with a lunch break they run on across it. TradingView
+    // SSE:600519 30m and 1h, session "0930-1130,1300-1500" Asia/Shanghai, v1-v6 alike (probes r4rev-2026-12 g30, g60):
+    // time("60") is 09:30, 10:30, 13:00, 14:00; "120" is 09:30, 13:00; "180" is 09:30 (to 14:00 with the lunch
+    // break skipped), then 14:00; "240" is 09:30 for the whole day.
+    const span = want * 1000;
+    const parts = sessionIntervals(String(root?.sessionSpec ?? ""), root?.timezone, open, close);
+    let done = 0;
+    let offset = NaN;
+    for (const [a, b] of parts) {
+        if (barTime >= a && barTime < b) { offset = done + (barTime - a); break; }
+        done += b - a;
     }
-    const d = new Date(t);
-    const midnight = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
-    if (unit === "D") {
-        const days = Math.floor(midnight / 86_400_000);
-        return (days - (days % count)) * 86_400_000;
+    if (!Number.isFinite(offset)) return open + Math.floor((barTime - open) / span) * span;
+    const bucket = Math.floor(offset / span) * span;
+    done = 0;
+    for (const [a, b] of parts) {
+        if (bucket < done + (b - a)) return a + (bucket - done);
+        done += b - a;
     }
-    if (unit === "W") {
-        // Weeks counted from the Monday before the epoch (1970-01-01 was a
-        // Thursday), so "2W" groups pairs of weeks rather than ignoring its 2.
-        const WEEK = 7 * 86_400_000, MONDAY = 3 * 86_400_000;
-        const index = Math.floor((midnight + MONDAY) / WEEK);
-        return (index - (((index % count) + count) % count)) * WEEK - MONDAY;
+    return NaN;
+}
+
+/** The trading day's in-session stretches from `open` to `close`, in UTC, in order, touching ones merged. */
+function sessionIntervals(spec: string, zone: string | undefined, open: number, close: number): Array<[number, number]> {
+    const parsed = parseSession(spec);
+    const DAY = 86_400_000;
+    const local = new Date(zonedFields(open, zone));
+    const day0 = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate());
+    const at = (day: number, min: number): number => {
+        const d = new Date(day + Math.floor(min / 1440) * DAY);
+        const m = min % 1440;
+        return utcFromZoned(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), Math.floor(m / 60), m % 60, 0, zone);
+    };
+    const raw: Array<[number, number]> = [];
+    for (let k = 0; k < 2; k++) {
+        for (const [startMin, endMin] of parsed.ranges) {
+            const a = Math.max(open, at(day0 + k * DAY, startMin)), b = Math.min(close, at(day0 + k * DAY, endMin));
+            if (a < b) raw.push([a, b]);
+        }
     }
-    const monthIndex = d.getUTCFullYear() * 12 + d.getUTCMonth();
-    const aligned = monthIndex - (monthIndex % count);
-    return Date.UTC(Math.floor(aligned / 12), aligned % 12, 1);
+    raw.sort((x, y) => x[0] - y[0]);
+    const out: Array<[number, number]> = [];
+    for (const r of raw) {
+        const last = out[out.length - 1];
+        if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
+        else out.push([r[0], r[1]]);
+    }
+    return out;
+}
+
+/**
+ * The open of the trading day holding `t`: the latest session open at or before it. A day opens with its
+ * overnight range's evening part when the session has one, else with its first range. NaN for a spec with no
+ * time ranges ("24x7", "regular").
+ */
+const sessionOpenAtOrBefore = (spec: string, zone: string | undefined, t: number): number => {
+    const parsed = parseSession(spec);
+    if (parsed.ranges.length === 0) return NaN;
+    const DAY = 86_400_000;
+    const evening = parsed.kinds.findIndex(k => k.wrap === "evening");
+    const first = evening >= 0 ? evening : 0;
+    const startMin = parsed.ranges[first][0];
+    const local = new Date(zonedFields(t, zone));
+    const day0 = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate());
+    for (let k = 0; k >= -4; k--) {
+        const day = new Date(day0 + k * DAY);
+        // The evening part opens the NEXT day's session: the day mask is that day's.
+        const tradingDay = new Date(day.getTime() + (evening >= 0 ? DAY : 0));
+        if (parsed.days && !parsed.days.has(tradingDay.getUTCDay() + 1)) continue;
+        const at = utcFromZoned(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), Math.floor(startMin / 60), startMin % 60, 0, zone);
+        if (at <= t) return at;
+    }
+    return NaN;
+};
+
+/**
+ * The opening time of the `spec`-timeframe period containing `t`: the engine's one bucket rule
+ * (`periodStart` in timeframes.ts, the one `timeframe.change` and `request.security` use).
+ *
+ * UTC-anchored, as everything in this file is. TradingView anchors intraday periods to the SESSION
+ * start instead, which agrees with this for any period that divides an hour and for a session
+ * opening on the hour (and, for a symbol that runs around the clock, whose session opens at 00:00 UTC,
+ * for any span) — and differs, for example, for "240" on a 09:30 open.
+ */
+function resolutionStart(t: number, resolution: string, clock = true): number {
+    return periodStart(t, String(resolution ?? ""), clock);
 }
 
 /**
  * `timeframe_bars_back` (v6, October 2025): the opening time of the period
  * `n` bars of the `resolution` timeframe away from the one containing `t`.
  * "Positive values go back in time; negative values give the expected time of
- * a future bar."
- *
- * Aligns first, so it is correct whether or not the caller already did.
+ * a future bar." The rule is `periodStep`'s, with TradingView's probes.
  */
-function stepTimeframeBars(t: number, resolution: string, n: number): number {
-    const start = resolutionStart(t, resolution);
-    if (!Number.isFinite(start) || !Number.isFinite(n)) return NaN;
-    const steps = Math.trunc(n);
-    if (steps === 0) return start;
-
-    // Arithmetic, not a loop: the offset is a script value, and stepping one
-    // period at a time made `timeframe_bars_back = 50000000` on "1" take
-    // seconds per bar. Every unit is a fixed span on the UTC calendar except
-    // the month, which is stepped by month index instead.
-    const spec = String(resolution ?? "").trim().toUpperCase();
-    const m = /^(\d*)([SDWM]?)$/.exec(spec)!;
-    const count = m[1] === "" ? 1 : parseInt(m[1], 10);
-    const unit = m[2];
-    if (unit === "M") {
-        const d = new Date(start);
-        const index = d.getUTCFullYear() * 12 + d.getUTCMonth() - steps * count;
-        return Date.UTC(Math.floor(index / 12), ((index % 12) + 12) % 12, 1);
-    }
-    const span = unit === "S" ? 1_000 : unit === "" ? 60_000 : unit === "D" ? 86_400_000 : 7 * 86_400_000;
-    return start - steps * count * span;
+function stepTimeframeBars(t: number, resolution: string, n: number, clock = true): number {
+    if (!Number.isFinite(n)) return NaN;
+    return periodStep(t, String(resolution ?? ""), Math.trunc(n), clock);
 }
 
 /**
@@ -642,7 +973,7 @@ export function time_close(
     ctx: any, resolution?: any, session?: any,
     timezone?: any, bars_back?: any, timeframe_bars_back?: any,
 ): number {
-    const open = time(ctx, resolution, session, timezone, bars_back, timeframe_bars_back);
+    const open = timeOf(ctx, "time_close", resolution, session, timezone, bars_back, timeframe_bars_back);
     if (!Number.isFinite(open)) return NaN;
 
     const unwrap = (x: any) => (x != null && typeof x.valueOf === "function" ? x.valueOf() : x);
@@ -650,8 +981,47 @@ export function time_close(
     // minute, and `time_close("")` on a daily chart was the open plus 60 s.
     const written = resolution == null ? "" : String(unwrap(resolution) ?? "");
     const spec = written.trim() === "" ? ctx?.resolution : written;
-    return resolutionEnd(open, String(spec));
+    const clock = ctx?.runsAroundTheClock?.() ?? true;
+    const end = resolutionEnd(open, String(spec), clock);
+    if (clock || !Number.isFinite(end)) return end;
+    // A symbol with a session closes its daily bar where the session ends, not at the next day's open:
+    // TradingView probes r3m-2026-12/G and G2 (NASDAQ:AAPL 1D, "0930-1600" America/New_York, v4-v6): time_close
+    // and time_close("D") are 16:00 New York on every bar but the exchange's half days (13:00, not known from
+    // the bars), where the engine gave the next day's 00:00.
+    // The same on an intraday chart: the day's last bar closes with the session (probe G2 on NASDAQ:AAPL 1h,
+    // v4-v6: the 15:30 New York bar closes at 16:00, not 16:30).
+    if (!/^(1?D|\d+)$/i.test(String(spec).trim())) return end;
+    const root = ctx?.main ?? ctx;
+    const close = sessionCloseAfter(String(root?.sessionSpec ?? ""), root?.timezone, open);
+    return Number.isFinite(close) && close < end ? close : end;
 }
+
+/**
+ * The end of the trading day whose session runs at or after `t`: the last range end of the first local day,
+ * from `t`'s own, holding a range that ends after `t`. A range that wraps midnight ends on the next day.
+ * NaN for a spec with no time ranges ("24x7", "regular").
+ */
+// A const, not a function declaration: exported for session.ts, kept out of the Pine built-ins (metadata.ts).
+export const sessionCloseAfter = (spec: string, zone: string | undefined, t: number): number => {
+    const parsed = parseSession(spec);
+    if (parsed.ranges.length === 0) return NaN;
+    const DAY = 86_400_000;
+    const local = new Date(zonedFields(t, zone));
+    const day0 = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate());
+    for (let k = 0; k < 4; k++) {
+        const day = new Date(day0 + k * DAY);
+        if (parsed.days && !parsed.days.has(day.getUTCDay() + 1)) continue;
+        let last = NaN;
+        parsed.ranges.forEach(([, endMin], i) => {
+            // The evening part of an overnight session goes on past midnight: its day ends with the morning part.
+            if (parsed.kinds[i]?.wrap === "evening") return;
+            const at = utcFromZoned(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), Math.floor(endMin / 60), endMin % 60, 0, zone);
+            if (at > t && !(at <= last)) last = at;
+        });
+        if (Number.isFinite(last)) return last;
+    }
+    return NaN;
+};
 
 /**
  * `time_tradingday` — the start of the trading day the bar belongs to.

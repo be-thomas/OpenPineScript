@@ -430,7 +430,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "array.min": {
           uses_context: false,
-          args: ["id"],
+          args: ["id","nth"],
           is_getter: false,
           returns: {"kind":"scalar","type":"any"},
           is_value: false,
@@ -438,7 +438,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "array.max": {
           uses_context: false,
-          args: ["id"],
+          args: ["id","nth"],
           is_getter: false,
           returns: {"kind":"scalar","type":"any"},
           is_value: false,
@@ -483,6 +483,14 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
           returns: {"kind":"scalar","type":"any"},
           is_value: false,
           ref: arrays.array["stdev"]
+      },
+      "array.standardize": {
+          uses_context: true,
+          args: ["id"],
+          is_getter: false,
+          returns: {"kind":"scalar","type":"any"},
+          is_value: false,
+          ref: arrays.array["standardize"]
       },
       "array.covariance": {
           uses_context: true,
@@ -700,6 +708,14 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
           is_value: false,
           ref: chart.isdaily
       },
+      "isdwm": {
+          uses_context: true,
+          args: [],
+          is_getter: true,
+          returns: {"kind":"scalar","type":"any"},
+          is_value: false,
+          ref: chart.isdwm
+      },
       "isweekly": {
           uses_context: true,
           args: [],
@@ -732,6 +748,14 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
           is_value: false,
           ref: chart.timenow
       },
+      "updatetime": {
+          uses_context: true,
+          args: [],
+          is_getter: true,
+          returns: {"kind":"scalar","type":"UNIX timestamp in milliseconds."},
+          is_value: false,
+          ref: chart.updatetime
+      },
       "heikinashi": {
           uses_context: false,
           args: ["symbol"],
@@ -750,17 +774,17 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "renko": {
           uses_context: false,
-          args: ["symbol","style","param"],
+          args: ["symbol","style","param","request_wicks","source"],
           is_getter: false,
-          returns: {"kind":"scalar","type":"Never returns — Renko bricks cannot be rebuilt here."},
+          returns: {"kind":"scalar","type":"The symbol, marked for Renko bricks."},
           is_value: false,
           ref: chart.renko
       },
       "linebreak": {
           uses_context: false,
-          args: ["symbol","lines"],
+          args: ["symbol","lines","number_of_lines"],
           is_getter: false,
-          returns: {"kind":"scalar","type":"Never returns — Line Break bars cannot be rebuilt here."},
+          returns: {"kind":"scalar","type":"The symbol, marked for Line Break lines."},
           is_value: false,
           ref: chart.linebreak
       },
@@ -1030,7 +1054,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "color.new": {
           uses_context: false,
-          args: ["colorStr","transp"],
+          args: ["color","transp"],
           is_getter: false,
           returns: {"kind":"scalar","type":"color"},
           is_value: false,
@@ -1038,7 +1062,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "color.rgb": {
           uses_context: false,
-          args: ["r","g","b","transp"],
+          args: ["red","green","blue","transp"],
           is_getter: false,
           returns: {"kind":"scalar","type":"color"},
           is_value: false,
@@ -1046,7 +1070,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "color.from_gradient": {
           uses_context: false,
-          args: ["value","bottomValue","topValue","bottomColor","topColor"],
+          args: ["value","bottom_value","top_value","bottom_color","top_color"],
           is_getter: false,
           returns: {"kind":"scalar","type":"color"},
           is_value: false,
@@ -1054,7 +1078,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "color.r": {
           uses_context: false,
-          args: ["c"],
+          args: ["color"],
           is_getter: false,
           returns: {"kind":"scalar","type":"color"},
           is_value: false,
@@ -1062,7 +1086,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "color.g": {
           uses_context: false,
-          args: ["c"],
+          args: ["color"],
           is_getter: false,
           returns: {"kind":"scalar","type":"color"},
           is_value: false,
@@ -1070,7 +1094,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "color.b": {
           uses_context: false,
-          args: ["c"],
+          args: ["color"],
           is_getter: false,
           returns: {"kind":"scalar","type":"color"},
           is_value: false,
@@ -1078,14 +1102,14 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "color.t": {
           uses_context: false,
-          args: ["c"],
+          args: ["color"],
           is_getter: false,
           returns: {"kind":"scalar","type":"color"},
           is_value: false,
           ref: (color.default || color)["t"]
       },
       "na": {
-          uses_context: false,
+          uses_context: true,
           args: ["x"],
           is_getter: false,
           returns: {"kind":"scalar","type":"any"},
@@ -2454,7 +2478,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "table.new": {
           uses_context: true,
-          args: ["position","columns","rows","bgcolor","frame_color","frame_width","border_color","border_width"],
+          args: ["position","columns","rows","bgcolor","frame_color","frame_width","border_color","border_width","force_overlay"],
           is_getter: false,
           returns: {"kind":"scalar","type":"any"},
           is_value: false,
@@ -2622,7 +2646,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "table.clear": {
           uses_context: true,
-          args: ["id"],
+          args: ["id","start_column","start_row","end_column","end_row"],
           is_getter: false,
           returns: {"kind":"scalar","type":"any"},
           is_value: false,
@@ -3356,6 +3380,14 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
           is_value: false,
           ref: late_members.ta["pivot_point_levels"]
       },
+      "ta.rci": {
+          uses_context: true,
+          args: ["source","length"],
+          is_getter: false,
+          returns: {"kind":"scalar","type":"any"},
+          is_value: false,
+          ref: late_members.ta["rci"]
+      },
       "ta.max": {
           uses_context: true,
           args: ["source"],
@@ -3390,7 +3422,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "ticker.modify": {
           uses_context: false,
-          args: ["tickerid","session","adjustment","rest"],
+          args: ["tickerid","session","adjustment","backadjustment","settlement_as_close","rest"],
           is_getter: false,
           returns: {"kind":"scalar","type":"any"},
           is_value: false,
@@ -4316,6 +4348,14 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
           is_value: false,
           ref: sources.hlcc4
       },
+      "tonumber": {
+          uses_context: false,
+          args: ["string"],
+          is_getter: false,
+          returns: {"kind":"scalar","type":"float"},
+          is_value: false,
+          ref: str.tonumber
+      },
       "str.tostring": {
           uses_context: true,
           args: ["value","format"],
@@ -4323,14 +4363,6 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
           returns: {"kind":"scalar","type":"any"},
           is_value: false,
           ref: str.str["tostring"]
-      },
-      "str.tonumber": {
-          uses_context: false,
-          args: ["string"],
-          is_getter: false,
-          returns: {"kind":"scalar","type":"any"},
-          is_value: false,
-          ref: str.str["tonumber"]
       },
       "str.format": {
           uses_context: false,
@@ -4502,7 +4534,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "strategy.cancel_all": {
           uses_context: true,
-          args: [],
+          args: ["when"],
           is_getter: false,
           returns: {"kind":"scalar","type":"any"},
           is_value: false,
@@ -4523,6 +4555,30 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
           returns: {"kind":"scalar","type":"any"},
           is_value: false,
           ref: strategy.processPendingOrders
+      },
+      "strategy.max_contracts_held_all": {
+          uses_context: true,
+          args: [],
+          is_getter: true,
+          returns: {"kind":"scalar","type":"any"},
+          is_value: false,
+          ref: strategy.max_contracts_held_all
+      },
+      "strategy.max_contracts_held_long": {
+          uses_context: true,
+          args: [],
+          is_getter: true,
+          returns: {"kind":"scalar","type":"any"},
+          is_value: false,
+          ref: strategy.max_contracts_held_long
+      },
+      "strategy.max_contracts_held_short": {
+          uses_context: true,
+          args: [],
+          is_getter: true,
+          returns: {"kind":"scalar","type":"any"},
+          is_value: false,
+          ref: strategy.max_contracts_held_short
       },
       "strategy.position_size": {
           uses_context: true,
@@ -5286,7 +5342,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "macd": {
           uses_context: true,
-          args: ["source","fastLen","slowLen","sigLen"],
+          args: ["source","fastlen","slowlen","siglen"],
           is_getter: false,
           returns: {"kind":"tuple","itemTypes":[{"kind":"series","type":"series float"},{"kind":"series","type":"series float"},{"kind":"series","type":"series float"}]},
           is_value: false,
@@ -5318,7 +5374,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "cross": {
           uses_context: true,
-          args: ["x","y"],
+          args: ["source1","source2"],
           is_getter: false,
           returns: {"kind":"scalar","type":"bool"},
           is_value: false,
@@ -5326,7 +5382,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "crossover": {
           uses_context: true,
-          args: ["x","y"],
+          args: ["source1","source2"],
           is_getter: false,
           returns: {"kind":"scalar","type":"bool"},
           is_value: false,
@@ -5334,7 +5390,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "crossunder": {
           uses_context: true,
-          args: ["x","y"],
+          args: ["source1","source2"],
           is_getter: false,
           returns: {"kind":"scalar","type":"bool"},
           is_value: false,
@@ -5452,6 +5508,14 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
           is_value: false,
           ref: ta.change
       },
+      "offset": {
+          uses_context: true,
+          args: ["source","length"],
+          is_getter: false,
+          returns: {"kind":"series","type":"float"},
+          is_value: false,
+          ref: ta.offset
+      },
       "falling": {
           uses_context: true,
           args: ["source","length"],
@@ -5478,7 +5542,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "variance": {
           uses_context: true,
-          args: ["source","length"],
+          args: ["source","length","biased"],
           is_getter: false,
           returns: {"kind":"series","type":"float"},
           is_value: false,
@@ -5486,7 +5550,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "stdev": {
           uses_context: true,
-          args: ["source","length"],
+          args: ["source","length","biased"],
           is_getter: false,
           returns: {"kind":"series","type":"float"},
           is_value: false,
@@ -5900,6 +5964,22 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
           is_value: false,
           ref: trades.strategy["opentrades"]["max_runup"]
       },
+      "strategy.opentrades.max_drawdown_percent": {
+          uses_context: true,
+          args: ["trade_num"],
+          is_getter: false,
+          returns: {"kind":"scalar","type":"any"},
+          is_value: false,
+          ref: trades.strategy["opentrades"]["max_drawdown_percent"]
+      },
+      "strategy.opentrades.max_runup_percent": {
+          uses_context: true,
+          args: ["trade_num"],
+          is_getter: false,
+          returns: {"kind":"scalar","type":"any"},
+          is_value: false,
+          ref: trades.strategy["opentrades"]["max_runup_percent"]
+      },
       "strategy.opentrades.profit_percent": {
           uses_context: true,
           args: ["trade_num"],
@@ -5925,8 +6005,8 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
           ref: trades.strategy["opentrades"]["commission"]
       },
       "strategy.opentrades.entry_comment": {
-          uses_context: false,
-          args: ["ctx","trade_num"],
+          uses_context: true,
+          args: ["trade_num"],
           is_getter: false,
           returns: {"kind":"scalar","type":"any"},
           is_value: false,
@@ -6077,8 +6157,8 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
           ref: trades.strategy["closedtrades"]["exit_time"]
       },
       "strategy.closedtrades.entry_comment": {
-          uses_context: false,
-          args: ["ctx","trade_num"],
+          uses_context: true,
+          args: ["trade_num"],
           is_getter: false,
           returns: {"kind":"scalar","type":"any"},
           is_value: false,
@@ -6134,7 +6214,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "plotarrow": {
           uses_context: true,
-          args: ["series","title","colorup","colordown","minheight","maxheight"],
+          args: ["series","title","colorup","colordown","transp","offset","minheight","maxheight","editable","show_last","display","format","precision","force_overlay"],
           is_getter: false,
           returns: {"kind":"scalar","type":"any"},
           is_value: false,
@@ -6174,7 +6254,7 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
       },
       "tickerid": {
           uses_context: false,
-          args: ["prefix","ticker","session","adjustment"],
+          args: ["prefix","ticker","session","adjustment","backadjustment","settlement_as_close"],
           is_getter: false,
           returns: {"kind":"scalar","type":"any"},
           is_value: false,
@@ -7067,6 +7147,14 @@ export function getGeneratedRegistry(): Record<string, StdlibEntry> {
           returns: {"kind":"scalar","type":"any"},
           is_value: false,
           ref: v6_members.syminfo["current_contract"]
+      },
+      "syminfo.cftc_code": {
+          uses_context: true,
+          args: [],
+          is_getter: true,
+          returns: {"kind":"scalar","type":"any"},
+          is_value: false,
+          ref: v6_members.syminfo["cftc_code"]
       },
       "timeframe.main_period": {
           uses_context: true,

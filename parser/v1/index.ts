@@ -6,7 +6,7 @@
  * as `createParser`, and each later version applies it to its own generated
  * classes. See parser/v2/index.ts and parser/v3/index.ts.
  */
-import { CharStream, CommonTokenStream, BaseErrorListener, Lexer, Parser } from "antlr4ng";
+import { CharStream, CommonTokenStream, Token, BaseErrorListener, Lexer, Parser } from "antlr4ng";
 import { PineV1Parser } from "./generated/PineV1Parser.js";
 import { PineV1TokenSource } from "../../lexer/v1/PineV1TokenSource.js";
 
@@ -41,6 +41,26 @@ export class ErrorCollector extends BaseErrorListener {
   }
 }
 
+/**
+ * Unicode space characters in a line's LEADING whitespace read as ordinary spaces.
+ *
+ * TradingView loads scripts with a no-break space (U+00A0) or an em space
+ * (U+2003) alone on a line, as indentation, or between the indentation and a
+ * comment (parity set 2026-12: 8d56fdc3, 172b2700, 3eceb03b). Anywhere else it
+ * refuses them ("no viable alternative at character '\u2003'"): between tokens,
+ * after the last token, before a trailing comment (probes uc_*, utrail_*,
+ * vprobe-errorsAB-2026-12). So only the run of spaces, tabs and Unicode spaces
+ * at the start of each line is converted; any other one is left for the lexer to
+ * refuse. The lexer knows only ' ' and tab. One character for one, so every line
+ * and column stays where it was.
+ */
+const UNICODE_SPACES = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/;
+const LEADING_UNICODE_SPACES = /^[ \t\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]+/gm;
+export function unicodeSpacesToSpaces(source: string): string {
+  if (!UNICODE_SPACES.test(source)) return source;
+  return source.replace(LEADING_UNICODE_SPACES, run => run.replace(/[^ \t]/g, " "));
+}
+
 export interface ParseResult<TTree> {
   tree: TTree;
   errorCount: number;
@@ -57,7 +77,7 @@ export function createParser<TParser extends Parser, TTree>(
   entry: (parser: TParser) => TTree,
 ): (source: string) => ParseResult<TTree> {
   return function parse(source: string): ParseResult<TTree> {
-    const inputStream = CharStream.fromString(source);
+    const inputStream = CharStream.fromString(unicodeSpacesToSpaces(source));
 
     // The custom token source wraps the generated lexer and turns indentation
     // into the virtual BEGIN/END/LEND tokens the grammar expects.
@@ -75,6 +95,10 @@ export function createParser<TParser extends Parser, TTree>(
     parser.addErrorListener(parserListener);
 
     const tree = entry(parser);
+
+    // A token reads its text from the input on every `getText()`, and the transpiler's walks read the same identifiers
+    // many times over; fix each token's text once.
+    for (const t of tokenStream.getTokens()) if (t.type !== Token.EOF) t.text = t.text;
 
     // Lexer and parser diagnostics are reported together — a bad token and the
     // syntax error it causes are one problem to the caller.

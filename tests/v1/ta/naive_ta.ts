@@ -571,8 +571,11 @@ export class NaiveTA {
     /** True Strength Index: double-smoothed EMA ratio, four independent EMAs. */
     tsi(longLen: number, shortLen: number): number {
         const close = this.history[this.history.length - 1];
+        // The engine's parameter names are the other way round from TradingView's tsi(source, short_length,
+        // long_length), whose reference smooths with long_length (the third argument) first. Probed on
+        // TradingView (xB_v6, _probes/r3h2-2026-12): the third argument is the inner length.
         const dbl = (innerId: string, outerId: string, x: number): number =>
-            this.ema(outerId, this.ema(innerId, x, longLen), shortLen);
+            this.ema(outerId, this.ema(innerId, x, shortLen), longLen);
 
         const prev = this.state.get("tsi_prevSrc");
         if (prev === undefined) {

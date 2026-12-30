@@ -76,6 +76,7 @@ openpinescript <script.pine> --data <data.csv> [flags]
 | `--out-summary` | file path | none | Writes the performance summary JSON. |
 | `--input` | `key=value` | none | Overrides one `input()`. Repeatable. Keys are `input_0`, `input_1`, ... in call order. |
 | `--dry-run` | none (boolean) | off | Runs ONE bar, prints the inputs JSON, exits 0. |
+| `--tradingview-symbols` | none (boolean) | off | Reads `input.symbol` defaults as TradingView renames them when a script is added (`SPY` becomes `BATS:SPY`, `NSE:NIFTY` becomes `NSE_DLY:NIFTY`). Off: every default stays as written. |
 | `--show-transpiled` | none (boolean) | off | Prints the generated JavaScript (to stdout) before running. |
 | `--compare-dir` | directory | none | Compare against TradingView exports named `chart_data.csv`, `trades.csv`, `summary.json` in it. |
 | `--compare-chart` | file | none | Compare plot columns against a TradingView chart export CSV. |

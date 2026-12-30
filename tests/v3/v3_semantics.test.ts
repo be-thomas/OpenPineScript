@@ -150,17 +150,17 @@ describe("v3 rejects a mutable variable passed to security()", () => {
 
   it("rejects a bare mutable reference", () => {
     expect(() => v3(`${MUTABLE}x = security("AAPL", "D", s)\n`))
-      .toThrow(/cannot use mutable variable 's'/);
+      .toThrow(/Cannot use mutable variable as an argument for security function!/);
   });
 
   it("rejects it nested inside a larger expression", () => {
     expect(() => v3(`${MUTABLE}x = security("AAPL", "D", s + close)\n`))
-      .toThrow(/cannot use mutable variable 's'/);
+      .toThrow(/Cannot use mutable variable as an argument for security function!/);
   });
 
-  it("names the function-wrapper workaround", () => {
+  it("is TradingView's text, which does not name the variable (vprobe-open2 ma_expr_v3)", () => {
     expect(() => v3(`${MUTABLE}x = security("AAPL", "D", s)\n`))
-      .toThrow(/Wrap the calculation in a function/);
+      .toThrow(/^(?!.*'s').*Cannot use mutable variable as an argument for security function!/);
   });
 
   it("accepts a non-mutable variable", () => {
@@ -171,7 +171,7 @@ describe("v3 rejects a mutable variable passed to security()", () => {
     expect(() => v3(`f() => close\nx = security("AAPL", "D", f())\n`)).not.toThrow();
   });
 
-  it("does not restrict mutable variables passed to other functions", () => {
+  it("does not restrict mutable variables passed to other functions outside security()", () => {
     expect(() => v3(`${MUTABLE}y = sma(s, 2)\n`)).not.toThrow();
   });
 });

@@ -255,7 +255,10 @@ plot(f.get(3), "f3")`, day);
 indicator("t")
 w = ta.pivot_point_levels("Woodie", timeframe.change("1D"), true)
 plot(w.get(0))`);
-    expect(c.errors[0]?.message).toMatch(/cannot be `true` when `type` is "Woodie"/);
+    // a run-time error on the dry bar no longer fails compile(): runHistory raises it, on bar 0
+    const r: any = s.runHistory(ramp);
+    expect(c.errors).toEqual([]);
+    expect(r.errors[0]?.message).toMatch(/cannot be `true` when `type` is "Woodie"/);
   });
 });
 

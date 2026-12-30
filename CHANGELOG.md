@@ -1,5 +1,52 @@
 # Changelog
 
+## 1.0.0 (2026-12-30)
+
+The TradingView parity release. On a test corpus of 17,281 scripts that run on TradingView, **93.3% now match TradingView exactly**: plots, drawings, trades, strategy statistics and logs. Every behaviour change was settled by probe scripts run on TradingView in each Pine version that has the feature (v1 to v6), and each one is pinned by a test built from TradingView's own output.
+
+### Behaviour changes to know about
+- **Results change wherever they used to differ from TradingView**: strategy fills, margin, risk rules, `request.security` values, `ta.*` first values and history, sessions and daylight-saving days, maths in the last bit. Expect different numbers from 0.2.x on the same script and data; the new ones are TradingView's.
+- **`request.security` runs the requested expression, and what it depends on, in the requested context**, as TradingView does: locals, the enclosing function's parameters, globals derived from `timeframe.period`, and another request's value.
+- **v6 strategies at 100% of equity** with stop or limit orders can now make no trades: margin is checked when the order is placed, as on TradingView.
+- **`Session.setSymbolResolver`** answers bare `input.symbol` defaults only; a default with an exchange is never passed to it. TradingView's symbol-search tables are opt-in (`Session.setTradingViewSymbols(true)`, CLI `--tradingview-symbols`), and a default equal to the chart's symbol is never remapped.
+- **Heikin-Ashi, Renko and Line Break requests ask the host for the base symbol** and build the bars in the engine. Plain bars supplied under a `heikinashi:` key are still transformed.
+- **Stricter compile errors, matched to TradingView**: v1–v6 rules for qualifiers, constant division, bool `na`, tuple sizes, string ternaries, redeclarations, `:=` on a global inside a function, plain `input()` with `type=` or bounds, float lengths for `macd`/`dmi`/`tsi` (v4–v6), a series length for `ta.rci` (v6), `na()` of a table (v4), and `strategy.close_all("…")` in v2–v4.
+
+### Strategy tester
+- Sizing, commission (cash per order; each fill's commission rounded to 10 significant digits), account currency, margin and margin calls (before the bar's exits, one per price point of the bar's path, in flat reversals, beside an opposite position, and against the day's filled-order limit).
+- Margin when placing orders: stop and limit orders are admitted at the placing bar's close; a flat reversal is judged on its own size.
+- Fills: same-tick fills, exits between two entry fills, exits already passed at the open (nearest level first, within one trade), midway opens, trailing offsets, stop-limit with `process_orders_on_close`, scale-outs and `qty_percent` splits.
+- Pyramiding counts entry fills that still hold something; explicit quantities floor to the quantity step; size-0 stop or limit entries placed flat do nothing.
+- `strategy.close`, `close_all` (positional arguments before v6), `cancel`/`cancel_all`, OCA groups without a name, re-called entries and exits.
+- Risk rules: `max_intraday_loss`, `max_drawdown`, `max_cons_loss_days` (settled with the day's last close) and `max_intraday_filled_orders`, all on the symbol's trading day.
+- Max drawdown, run-up and drawdown per trade, `profit_percent`, `position_avg_price` and `strategy.openprofit` with `calc_on_order_fills`.
+- The CLI re-runs the script on the ticks after a fill when `calc_on_order_fills` is on.
+
+### request.security
+- Lower-timeframe requests: the forming intrabar on a live bar, the shortened 1-minute window after a chart-timeframe request (whether or not it runs), the trading week on forex and futures, and `calc_bars_count`.
+- D/W/M and multi-day buckets, library state, unused requests, `barstate.islast` and `bar_index` inside a request, rollback of the requested context on live ticks.
+- New chart types: **Renko** (Traditional box) and **Line Break**.
+- `Session.provideRequestData` for `request.*` series.
+- **Faster**: requested contexts run only the statements their expression depends on, sites asking for the same data share one run, and nested requests are evaluated once per requested bar. Scripts with many lower-timeframe requests run 5–10× faster than with full-script context runs, and memory stays bounded. `PINE_SLICING`, `PINE_NESTED_SHARE` and `PINE_RUN_UNION` (set to 0) switch these off for bisecting.
+
+### ta.*, math and values
+- `math.sin/cos/tan/exp/log/pow` reproduce TradingView's last-bit results; `ta.alma`, `ta.bb`, windowed sums, `math.avg` and `math.round` follow TradingView's order of operations.
+- Functions called on only some bars keep history by bar, as TradingView does (highest/lowest, wma, swma, alma, mom, roc, change, dev, cci, linreg, range, percentrank, pivots, sar, cog, tsi, dmi, supertrend, rci).
+- `ta.percentile_*`, `ta.correlation`, `ta.bbw`, `ta.stdev`/`ta.variance` with `biased = false`, `ta.rising`/`ta.falling`, `ta.vwap` anchors, `cross()` around equal and na values, pivots with named arguments and na windows, first values of mfi, cmo and rci.
+- Built-ins read with `[]` inside a function keep one history per call site.
+- `color.from_gradient`, `color.new` with na, `str.format`, `str.tostring` of large floats, arrays and negatives.
+
+### Language and runtime
+- Same-named locals in sibling blocks, branch and function locals and keyword arguments keep their own history; `var` values and their collections roll back on re-executed bars.
+- v4–v6 lazy ternary: the base of `(expr)[n]` in a branch runs every time the ternary runs.
+- `array.slice` is a view of its source; `array.min`/`array.max` take an nth argument; `array.standardize`; `matrix.reshape` in place.
+- Sessions and time: daylight-saving days, `time(tf, session)` across a clock change and a lunch break, session-anchored `time(tf)`, `session.islastbar`, `time_close`, `syminfo.session`, time zones.
+- Drawings: over-limit cleanup order, `na()` of a deleted drawing, float widths truncated, na text is "", linefill cascades, `table.clear` ranges.
+- Parser: clearer messages for pasted text that breaks the parse (`@version` without `//`, HTML escapes, Markdown fences, stray `;`) and for block-shape errors.
+
+### Build
+- Builds and tests run on Windows (CRLF fixtures, antlr-ng's CLI found from its package.json, the bundle test imports by file URL). Thanks to MenezAour and eloi969.
+
 ## 0.2.2 (2026-12-05)
 
 ### Engine

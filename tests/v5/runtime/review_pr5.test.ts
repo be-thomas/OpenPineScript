@@ -39,9 +39,10 @@ describe("4 — strategy.close(id) is named as TradingView names it", () => {
       .toBe("Close entry(s) order L");
   });
 
-  it("exit_comment is na when the close had no comment", () => {
-    expect(last(run(SRC + "x = strategy.closedtrades > 0 and na(strategy.closedtrades.exit_comment(0))\n", "x")))
-      .toBe(true);
+  it("exit_comment is the exit's id when the close had no comment", () => {
+    // TradingView (vprobe-drawings-2026-12 b1-out/29_tr_v5): xc=Close entry(s) order L; it was na here.
+    expect(last(run(SRC + 'x = strategy.closedtrades > 0 ? strategy.closedtrades.exit_comment(0) : "-"\n', "x")))
+      .toBe("Close entry(s) order L");
   });
 });
 

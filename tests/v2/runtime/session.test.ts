@@ -26,10 +26,10 @@ describe("Session.compile — metadata, inputs, errors", () => {
     it("normalizes a v2 restriction into a structured error with line/col", () => {
         // The annotation matters: ':=' is a v2 token, so an unannotated script is
         // v1 and fails in the PARSE phase instead of reaching the v2 guard.
-        const c = new Session().compile("//@version=2\ny = 1\nx := 2\n");
+        const c = new Session().compile("//@version=2\nstudy(\"t\")\ny = 1\nx := 2\n");
         assert.strictEqual(c.errors.length, 1);
         assert.strictEqual(c.errors[0].phase, "transpile");
-        assert.strictEqual(c.errors[0].line, 3);
+        assert.strictEqual(c.errors[0].line, 4);
         assert.match(c.errors[0].message, /not declared/);
     });
 
@@ -60,7 +60,7 @@ describe("render model — series types & pane placement (B1/B5)", () => {
 
     it("maps plotcandle → candle, bgcolor → bgcolor (always main)", () => {
         const s = new Session();
-        s.compile('plotcandle(open, high, low, close, "C")\nbgcolor("#FF0000")\n');
+        s.compile('study("t")\nplotcandle(open, high, low, close, "C")\nbgcolor("#FF0000")\n');
         const r = s.runHistory(candles([10, 20]));
         const candle = r.series.find((x) => x.type === "candle")!;
         const bg = r.series.find((x) => x.type === "bgcolor")!;
@@ -72,7 +72,7 @@ describe("render model — series types & pane placement (B1/B5)", () => {
 
     it("plotshape maps to a marker series", () => {
         const s = new Session();
-        s.compile('plotshape(close > 10, "Sig")\n');
+        s.compile('study("t")\nplotshape(close > 10, "Sig")\n');
         const r = s.runHistory(candles([5, 15]));
         assert.strictEqual(r.series[0].type, "marker");
     });
@@ -87,7 +87,7 @@ describe("runScript one-shot", () => {
 
     it("applies input overrides", () => {
         // plot the input value; override it and confirm the series reflects the override
-        const r = runScript('len = input(5, "L")\nplot(len)\n', { candles: candles([1, 2]), inputs: { input_0: 9 } });
+        const r = runScript('study("t")\nlen = input(5, "L")\nplot(len)\n', { candles: candles([1, 2]), inputs: { input_0: 9 } });
         assert.strictEqual((r.series[0].data[0] as any).value, 9);
     });
 
@@ -98,7 +98,7 @@ describe("runScript one-shot", () => {
         // is 6-hour bars at their real span: the 06:00 bar of day 1 ends at 12:00,
         // after day 0 closed and before day 1 does.
         const DAY = 86_400_000;
-        const r = runScript('//@version=3\nh = security("AAPL", "D", close)\nplot(h)\n', {
+        const r = runScript('//@version=3\nstudy("t")\nh = security("AAPL", "D", close)\nplot(h)\n', {
             chart: { symbol: "X", timeframe: "360" },
             candles: [{ time: DAY + DAY / 4, open: 5, high: 5, low: 5, close: 5, volume: 1 }],
             securities: [{ symbol: "AAPL", resolution: "D", candles: [
@@ -113,7 +113,7 @@ describe("runScript one-shot", () => {
 describe("live tick/commit via Session (P3)", () => {
     it("emits provisional deltas and rolls back re-ticks", () => {
         const s = new Session();
-        s.compile("c = cum(close)\nplot(c)\n");
+        s.compile("study(\"t\")\nc = cum(close)\nplot(c)\n");
         s.runHistory(candles([10])); // committed cum = 10
 
         let d = s.tick({ time: 1, open: 5, high: 5, low: 5, close: 5, volume: 1 });
@@ -132,7 +132,7 @@ describe("live tick/commit via Session (P3)", () => {
 describe("Session version state", () => {
     it("reports the compiled script's version", () => {
         const s = new Session();
-        s.compile("//@version=2\nplot(close)\n");
+        s.compile("//@version=2\nstudy(\"t\")\nplot(close)\n");
         assert.strictEqual(s.pineVersion, 2);
     });
 
@@ -145,10 +145,10 @@ describe("Session version state", () => {
         // somewhere that will not be implemented later — an annotation naming a
         // version Pine does not have.
         const s = new Session();
-        s.compile("//@version=2\nplot(close)\n");
+        s.compile("//@version=2\nstudy(\"t\")\nplot(close)\n");
         assert.strictEqual(s.pineVersion, 2);
 
-        const result = s.compile("//@version=9\nplot(close)\n");
+        const result = s.compile("//@version=9\nstudy(\"t\")\nplot(close)\n");
         assert.ok(result.errors.length > 0);
         assert.notStrictEqual(s.pineVersion, 2);
         assert.strictEqual(s.pineVersion, 1);

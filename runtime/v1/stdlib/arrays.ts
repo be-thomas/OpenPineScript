@@ -1,5 +1,6 @@
 import type { Context } from "../context";
 import { byField, sortKey, compareKeys, isObject } from "./sort_field";
+import { arrayMutations, VIEW, VER, refreshView, bumpVersion, trackVersion, type SliceView } from "../arrayMutations";
 /**
  * Pine Script arrays — the `array.*` namespace.
  *
@@ -27,9 +28,91 @@ import { byField, sortKey, compareKeys, isObject } from "./sort_field";
 
 import { val } from "../../../utils/v2/common";
 
+/** Numbers ascending, then every `na` (TradingView keeps them, last). */
+function sortedForPercentile(a: any[]): number[] {
+    const xs = a.map(Number);
+    const nums = xs.filter((x) => !Number.isNaN(x)).sort((x, y) => x - y);
+    for (let i = nums.length; i < xs.length; i++) nums.push(NaN);
+    return nums;
+}
+
+/** The `percentage` argument of array.percentile_*: TradingView refuses one outside [0, 100] at runtime. */
+function percentileArg(percentage: any, fn: string): number {
+    const p = Number(val(percentage));
+    if (p < 0 || p > 100) {
+        const shown = Number.isInteger(p) ? p.toFixed(1) : String(p);
+        throw new Error(`Invalid value of the 'percentage' argument (${shown}) in the '${fn}' function. It must be in the range [0..100].`);
+    }
+    return p;
+}
+
+/**
+ * TradingView's array.percentile_linear_interpolation.
+ *
+ * Element k of the N ascending values ranks at (k + 0.5) / N, so the percentile
+ * P sits between elements k = floor(P/100 * N - 0.5) and k + 1, and is clamped to
+ * the first and last. TradingView takes the fraction as (P - 100 * (k + 0.5) / N)
+ * * N / 100 and interpolates as a + (b - a) * fraction: bit-identical on 16,315 of
+ * 16,452 array values and every all-integer one (probe fx1-2026-12/p1d; the rest
+ * are arrays built with math.pow, whose last bit differs there). P/100 * N - 0.5
+ * taken as the fraction directly was a bit off on about one value in five, and
+ * ta.percentile_linear_interpolation's float order is different again (stdlib/ta.ts).
+ *
+ * `sorted` is ascending with any NaN at the end. `naAware` (arrays): when the
+ * array holds an na, a value that needs interpolating is na, while a position
+ * landing exactly on an element returns it (probe fx1-2026-12/p1c).
+ */
+function percentileLinear(sorted: number[], percentage: number, naAware = false): number {
+    const n = sorted.length;
+    if (n === 0) return NaN;
+    const x = (percentage / 100) * n - 0.5;
+    if (x <= 0) return sorted[0];
+    if (x >= n - 1) return sorted[n - 1];
+    const k = Math.floor(x);
+    const fraction = (percentage - 100 * (k + 0.5) / n) * n / 100;
+    if (fraction === 0) return sorted[k];
+    if (naAware && Number.isNaN(sorted[n - 1])) return NaN;
+    const a = sorted[k];
+    return a + (sorted[k + 1] - a) * fraction;
+}
+
+/**
+ * `array.slice` is a VIEW of its source: "If an object from the slice changes, the changes are applied to both the
+ * new and the original arrays" (reference). The slice is an ordinary array marked with the span it shows
+ * (../arrayMutations.ts); every array function reads it fresh from the source first (`arr`), and the mutating ones
+ * write it back (`syncSource`): `upRejections.slice(0, k).clear()` empties the first k elements of `upRejections`,
+ * which a published library relies on (it read index -1 of the array it had cleared only in the copy).
+ */
+
+/**
+ * After a mutation of `a`: its views read it again, and a slice passes it on to its source (and on up). `setAt`: the
+ * mutation replaced that one element and nothing else, which a view passes on as one element.
+ */
+function syncSource<T>(a: any[], result?: T, setAt?: number): T {
+    bumpVersion(a, setAt);
+    const v: SliceView | undefined = (a as any)[VIEW];
+    if (v && setAt !== undefined && v.from + setAt < v.src.length) {
+        v.src[v.from + setAt] = a[setAt];
+        syncSource(v.src, undefined, v.from + setAt);
+        v.seenVer = (v.src as any)[VER] ?? 0;
+        v.seenEpoch = arrayMutations.count;
+        v.srcLen = v.src.length;
+    } else if (v) {
+        v.src.splice(v.from, v.len, ...a);
+        v.len = a.length;
+        syncSource(v.src);
+        // The view holds what it just wrote.
+        v.seenVer = (v.src as any)[VER] ?? 0;
+        v.seenEpoch = arrayMutations.count;
+        v.srcLen = v.src.length;
+    }
+    return result as T;
+}
+
 /** Unwraps a Series and asserts the result really is an array. */
 function arr(id: any, fn: string): any[] {
     const a = val(id);
+    if (Array.isArray(a) && (a as any)[VIEW]) refreshView(a);
     if (!Array.isArray(a)) {
         // `na` unwraps to NaN, which is a number, and reporting it as one named
         // the wrong thing: `array<int> a = na` then `array.push(a, 111)` — which
@@ -135,9 +218,15 @@ const num = (x: any): number => Number(val(x));
 const finite = (a: any[]): number[] =>
     a.map(x => Number(val(x))).filter(x => Number.isFinite(x));
 
+// TradingView RE10043: "Array is too large. Maximum size is 100000." (capture 5be093c38e: 20 pushes per
+// bar, stopped by the 100001st at bar 5000).
+const ARRAY_MAX = 100_000;
+function arrayTooLarge(): never { throw new Error(`Array is too large. Maximum size is ${ARRAY_MAX}.`); }
+
 function sized(size: any, initial: any): any[] {
     const n = Number(val(size)) || 0;
     if (n < 0) throw new Error(`array.new: size cannot be negative (got ${n})`);
+    if (n > ARRAY_MAX) arrayTooLarge();
     return new Array(n).fill(val(initial));
 }
 
@@ -164,9 +253,11 @@ export const array = {
     // Pine has one constructor per element type. They differ only in the
     // default fill value, since the element type is not tracked at run time.
     new_float: (size: any = 0, initial_value: any = NaN) => sized(size, initial_value ?? NaN),
-    new_int: (size: any = 0, initial_value: any = 0) => sized(size, initial_value ?? 0),
+    // TradingView probe r4e4-2026-12 arr (v5, v6): `array.new_int(3)` and `array.new<int>(3)` hold na, as floats do.
+    new_int: (size: any = 0, initial_value: any = NaN) => sized(size, initial_value ?? NaN),
     new_bool: (size: any = 0, initial_value: any = false) => sized(size, initial_value ?? false),
-    new_string: (size: any = 0, initial_value: any = "") => sized(size, initial_value ?? ""),
+    // An na string is "" (see safe_eq_na): `array.new_string(n, na)` holds empty strings.
+    new_string: (size: any = 0, initial_value: any = "") => { const v = val(initial_value); return sized(size, v == null || v !== v ? "" : initial_value); },
     new_color: (size: any = 0, initial_value: any = null) => sized(size, initial_value ?? null),
     new_line: (size: any = 0, initial_value: any = null) => sized(size, initial_value ?? null),
     new_linefill: (size: any = 0, initial_value: any = null) => sized(size, initial_value ?? null),
@@ -174,26 +265,29 @@ export const array = {
     /**
      * The value `percentage` percent of the array's values are at or below,
      * by nearest rank: `ceil(P/100 * N)` over the ascending values, so the
-     * answer is always one of them. The rule `ta.percentile_nearest_rank`
-     * applies to a window. `na` values are left out.
+     * answer is always one of them. As TradingView (probes fx1-2026-12/p1b,
+     * p1c, v5 and v6; the functions are v5+): `na` elements are kept, sorted
+     * after every number, and count in N, so a rank that lands on them is na.
+     * A percentage outside [0, 100] is a runtime error.
      */
     percentile_nearest_rank: (id: any, percentage: any): number => {
-        const xs = arr(id, "array.percentile").map(Number).filter(Number.isFinite).sort((a, b) => a - b);
+        const p = percentileArg(percentage, "array.percentile_nearest_rank");
+        if (Number.isNaN(p)) return NaN;
+        const xs = sortedForPercentile(arr(id, "array.percentile"));
         if (xs.length === 0) return NaN;
-        const rank = Math.ceil((Number(val(percentage)) / 100) * xs.length);
+        const rank = Math.ceil((p / 100) * xs.length);
         return xs[Math.min(Math.max(rank, 1), xs.length) - 1];
     },
 
     /**
      * The same percentile, interpolating linearly between the two values that
-     * straddle it — the rule `ta.percentile_linear_interpolation` applies.
+     * straddle it, by TradingView's rule (../percentile.ts; NumPy's
+     * P/100 * (N - 1), used before, was off on every non-trivial percentage).
      */
     percentile_linear_interpolation: (id: any, percentage: any): number => {
-        const xs = arr(id, "array.percentile").map(Number).filter(Number.isFinite).sort((a, b) => a - b);
-        if (xs.length === 0) return NaN;
-        const pos = (Number(val(percentage)) / 100) * (xs.length - 1);
-        const lo = Math.floor(pos), hi = Math.ceil(pos);
-        return xs[lo] + (xs[hi] - xs[lo]) * (pos - lo);
+        const p = percentileArg(percentage, "array.percentile_linear_interpolation");
+        if (Number.isNaN(p)) return NaN;
+        return percentileLinear(sortedForPercentile(arr(id, "array.percentile")), p, true);
     },
     new_label: (size: any = 0, initial_value: any = null) => sized(size, initial_value ?? null),
     new_box: (size: any = 0, initial_value: any = null) => sized(size, initial_value ?? null),
@@ -211,13 +305,23 @@ export const array = {
         // `array.get(id, na)` is na, not an error (TradingView capture, popular-author
         // batch 2026-11-21, v6); `set` and the rest still reject an na index. v4 was
         // not probed and keeps raising.
+        // v4 too: TradingView ran v4 scripts whose `array.get` index is na on the first
+        // bars without an error (errors stream 2026-12: 0ec9ce1dcd).
         const at = val(index);
-        if (ctx?.profile?.version >= 5 && (at === null || at === undefined || (typeof at === "number" && Number.isNaN(at)))) return NaN;
+        if (at === null || at === undefined || (typeof at === "number" && Number.isNaN(at))) return NaN;
         return a[bounds(a, index, "get", negativeIndices(ctx))];
     },
     set: (ctx: Context, id: any, index: any, value: any) => {
         const a = arr(id, "set");
-        a[bounds(a, index, "set", negativeIndices(ctx))] = val(value);
+        // `array.set(id, na, x)` does nothing: TradingView ran eleven scripts (v4-v6) that
+        // set at an index computed from `ta.lowest`/`ta.highest` while those are still na
+        // (errors stream 2026-12: 517ef94ed2 `binIdx = math.floor((close - ta.lowest(low,
+        // 200)) / binSize)` on bar 0) and raised nothing.
+        const at = val(index);
+        if (at === null || at === undefined || (typeof at === "number" && Number.isNaN(at))) return;
+        const i = bounds(a, index, "set", negativeIndices(ctx));
+        a[i] = val(value);
+        syncSource(a, undefined, i);
     },
     size: (id: any) => arr(id, "size").length,
 
@@ -269,18 +373,18 @@ export const array = {
     },
 
     // --- Mutation ----------------------------------------------------------
-    push: (id: any, value: any) => { arr(id, "push").push(val(value)); },
+    push: (id: any, value: any) => { const a = arr(id, "push"); a.push(val(value)); if (a.length > ARRAY_MAX) arrayTooLarge(); syncSource(a); },
     pop: (id: any) => {
         const a = arr(id, "pop");
         if (!a.length) throw new Error("array.pop: array is empty");
-        return a.pop();
+        return syncSource(a, a.pop());
     },
     shift: (id: any) => {
         const a = arr(id, "shift");
         if (!a.length) throw new Error("array.shift: array is empty");
-        return a.shift();
+        return syncSource(a, a.shift());
     },
-    unshift: (id: any, value: any) => { arr(id, "unshift").unshift(val(value)); },
+    unshift: (id: any, value: any) => { const a = arr(id, "unshift"); a.unshift(val(value)); if (a.length > ARRAY_MAX) arrayTooLarge(); syncSource(a); },
     insert: (ctx: Context, id: any, index: any, value: any) => {
         const a = arr(id, "insert");
         let i = Number(val(index));
@@ -293,12 +397,14 @@ export const array = {
             throw new Error(`In 'array.insert()' function. Index ${i} is out of bounds, array size is ${a.length}.`);
         }
         a.splice(i, 0, val(value));
+        if (a.length > ARRAY_MAX) arrayTooLarge();
+        syncSource(a);
     },
     remove: (ctx: Context, id: any, index: any) => {
         const a = arr(id, "remove");
-        return a.splice(bounds(a, index, "remove", negativeIndices(ctx)), 1)[0];
+        return syncSource(a, a.splice(bounds(a, index, "remove", negativeIndices(ctx)), 1)[0]);
     },
-    clear: (id: any) => { arr(id, "clear").length = 0; },
+    clear: (id: any) => { const a = arr(id, "clear"); a.length = 0; syncSource(a); },
     /**
      * Fills a contiguous range, and RETURNS THE ARRAY.
      *
@@ -323,7 +429,7 @@ export const array = {
         const to = index_to === undefined || val(index_to) === undefined
             ? a.length : Number(val(index_to));
         a.fill(val(value), from, to);
-        return a;
+        return syncSource(a, a);
     },
 
     // --- Whole-array operations -------------------------------------------
@@ -332,14 +438,24 @@ export const array = {
     // id1 sees it grow. The rest mutate in place. Pine draws these lines, not
     // us; the shapes are copied, not chosen.
     copy: (id: any) => arr(id, "copy").slice(),
-    slice: (id: any, index_from: any, index_to: any) =>
-        arr(id, "slice").slice(Number(val(index_from)), Number(val(index_to))),
+    slice: (id: any, index_from: any, index_to: any) => {
+        const src = arr(id, "slice");
+        const from = Number(val(index_from)), to = Number(val(index_to));
+        const out = src.slice(from, to);
+        // A plain span only: anything slice() itself would reinterpret (negative, fractional) stays a copy.
+        if (Number.isInteger(from) && Number.isInteger(to) && from >= 0 && to >= from && to <= src.length) {
+            trackVersion(src);
+            Object.defineProperty(out, VIEW, { value: { src, from, len: out.length, seenVer: (src as any)[VER], seenEpoch: arrayMutations.count, srcLen: src.length } as SliceView, enumerable: false });
+        }
+        return out;
+    },
     concat: (id1: any, id2: any) => {
         const a = arr(id1, "concat");
         a.push(...arr(id2, "concat"));
-        return a;
+        if (a.length > ARRAY_MAX) arrayTooLarge();
+        return syncSource(a, a);
     },
-    reverse: (id: any) => { arr(id, "reverse").reverse(); },
+    reverse: (id: any) => { const a = arr(id, "reverse"); a.reverse(); syncSource(a); },
     /**
      * `array.sort_indices(id, order, sort_field)` — the indices that WOULD
      * sort the array, which is left as it is. v6 (April 2026) adds
@@ -373,11 +489,13 @@ export const array = {
         // v6, April 2026: an array of objects sorts by `sort_field`.
         if (byField(ctx, a)) {
             a.sort((x, y) => (desc ? -1 : 1) * compareKeys(sortKey(x, sort_field), sortKey(y, sort_field)));
+            syncSource(a);
             return;
         }
         // Numeric compare, NOT JavaScript's default lexicographic sort — which
         // would order [2, 10] as [10, 2].
         a.sort((x, y) => (desc ? num(y) - num(x) : num(x) - num(y)));
+        syncSource(a);
     },
 
     /**
@@ -450,13 +568,24 @@ export const array = {
         const f = finite(arr(id, "avg"));
         return f.length ? f.reduce((s, x) => s + x, 0) / f.length : NaN;
     },
-    min: (id: any) => {
-        const f = finite(arr(id, "min"));
-        return f.length ? Math.min(...f) : NaN;
+    // `nth` (v5+) picks the nth smallest (largest) of the members that are not na, duplicates
+    // counted: [4, 1, 3, 2, 1] gives 1, 1, 2, 3, 4 for min nth 0..4 and 4, 3, 2, 1 for max nth 0, 1, 2, 4.
+    // (TradingView probe r3h b10, v5 and v6; v4 has no nth: "Too much arguments"). An nth at or past the
+    // array's size gives na here. TradingView stops with RE10045 ("Index 3 is out of bounds, array size is 3")
+    // when the value is used, and runs on when it is not (probe r3h b13: an unused array.min(a, 4) on four
+    // members): its compiler drops unused code, which the engine does not, so an error here would stop
+    // scripts that TradingView runs.
+    min: (id: any, nth?: any) => {
+        const a = arr(id, "min"), f = finite(a);
+        if (nth === undefined || val(nth) === undefined) return f.length ? Math.min(...f) : NaN;
+        const i = Math.floor(num(nth));
+        return i >= 0 ? f.sort((x, y) => x - y)[i] ?? NaN : NaN;
     },
-    max: (id: any) => {
-        const f = finite(arr(id, "max"));
-        return f.length ? Math.max(...f) : NaN;
+    max: (id: any, nth?: any) => {
+        const a = arr(id, "max"), f = finite(a);
+        if (nth === undefined || val(nth) === undefined) return f.length ? Math.max(...f) : NaN;
+        const i = Math.floor(num(nth));
+        return i >= 0 ? f.sort((x, y) => y - x)[i] ?? NaN : NaN;
     },
     range: (id: any) => {
         const f = finite(arr(id, "range"));
@@ -483,6 +612,21 @@ export const array = {
     /** `biased` (default true) divides by n; false divides by n - 1. */
     variance: (ctx: Context, id: any, biased: any = true) => dispersion(ctx, arr(id, "variance"), biased),
     stdev: (ctx: Context, id: any, biased: any = true) => Math.sqrt(dispersion(ctx, arr(id, "stdev"), biased)),
+    /**
+     * `array.standardize(id)`: a new array of z-scores, (x - mean) / stdev, with the population stdev
+     * (`array.stdev`'s default) of the non-na elements; an na element stays na. TradingView (probes
+     * dev-docs/tv-parity/_probes/r3a-2026-12/e1 g-std, v5 and v6): [1, 2, 3, 4, 10] gives
+     * [-0.9486832980505138, ..., 1.8973665961010275], [1, na, 3, 8] gives [-1.0190493307, NaN, -0.3396831102,
+     * 1.358732441]; with no spread at all ([5, 5, 5], or one element) every element is 1; empty gives empty.
+     */
+    standardize: (ctx: Context, id: any) => {
+        const a = arr(id, "standardize").map(x => Number(val(x)));
+        const f = a.filter(x => Number.isFinite(x));
+        if (!f.length) return a.map(() => NaN);
+        const mean = f.reduce((t, x) => t + x, 0) / f.length;
+        const sd = f.length < 2 ? 0 : Math.sqrt(dispersion(ctx, f, true));
+        return a.map(x => (!Number.isFinite(x) ? NaN : sd > 0 ? (x - mean) / sd : 1));
+    },
     covariance: (ctx: Context, id1: any, id2: any, biased: any = true) => {
         const a = finite(arr(id1, "covariance"));
         const b = finite(arr(id2, "covariance"));

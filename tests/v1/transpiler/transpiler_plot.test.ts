@@ -410,7 +410,7 @@ describe("Plot backfill and edge cases", () => {
     it("backfills null for bars before a conditional plot appears", () => {
         // Plot only fires on bar 2 (n == 2)
         const ctx = runPlot(
-            'if n == 2\n    plot(close, "Late")\n',
+            '//@version=2\nif n == 2\n    plot(close, "Late")\n',
             [
                 { o: 10, h: 15, l: 5, c: 10 },
                 { o: 10, h: 15, l: 5, c: 20 },

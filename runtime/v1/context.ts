@@ -1,16 +1,21 @@
 import { cloneState } from "./stateClone";
+import { barPath as pathOf } from "./broker/path";
 import { PREFIX, removePrefix, extractFunctionName } from "../../utils/v2/common";
 import { Series, SeriesSnapshot } from "./Series";
 import { REGISTRY, viewFor } from "./stdlib";
-import { legacyFromGradient } from "./stdlib/color";
 import { MATRIX_TAG } from "./stdlib/matrix";
-import { DerivedSeries, canonicalTimeframe, periodEnd, periodIndex, specSeconds } from "./timeframes";
+import { arrayMutations, freshArray } from "./arrayMutations";
+
+import { DerivedSeries, canonicalTimeframe, periodEnd, periodIndex, periodStart, specSeconds } from "./timeframes";
 import { processPendingOrders, MarketOrder } from "./stdlib/strategy";
 import { brokerFor } from "./broker";
 import { V6_ONLY_PARAMS, V6_POSITIONAL } from "./stdlib/renames6";
-import { V5_POSITIONAL, V4_RENAMED_PARAMS } from "./stdlib/renames5";
+import { V5_POSITIONAL, V4_POSITIONAL, V4_RENAMED_PARAMS, V5_KEYWORD_PARAMS, POW_KEYWORD_PARAMS } from "./stdlib/renames5";
 import type { FootprintLevel } from "./footprint";
-import { LanguageProfile, DEFAULT_PROFILE } from "../../transpiler/common/profiles";
+import { LanguageProfile, DEFAULT_PROFILE, profileFor } from "../../transpiler/common/profiles";
+import { parseTickerId, toInternalTickerId } from "./tickerId";
+import { parseChartType, buildChartType, type ChartTypeCandles } from "./chartTypes";
+import { tradingWeekStart } from "./tradingDay";
 
 // Define Trade Types
 export interface Trade {
@@ -38,23 +43,25 @@ export interface Trade {
      * without this the entry row of every trade reads "Close".
      */
     entryId?: string;
+    /** The comment of the entry order, when it had one. */
+    entryComment?: string;
     /**
-     * Favourable and adverse excursion, in currency, over the life of the
-     * trade — how far the position ran in the script's favour before it
-     * closed, and how far against.
-     *
-     *   run-up   = (highest price while open - entry price) * qty   [long]
-     *   drawdown = (entry price - lowest price while open)  * qty   [long]
-     *
-     * mirrored for a short. TradingView states the price form of both and
-     * reports them per trade; the exit price does not enter either one.
-     * Both are >= 0, and both are measured against the position's average
-     * price so a pyramided add moves them the way it moves the P&L.
+     * Favourable and adverse excursion, in the strategy's currency, over the life of the
+     * trade: how far it ran in the script's favour before it closed, and how far against.
+     * Each trade is measured on its own, from its own entry price, along the bar path
+     * between its entry fill and its exit fill (see `Context.advanceExcursion`), scaled by
+     * its own quantity. The entry commission counts (`run_up = max(0, best - fee)`,
+     * `drawdown = worst + fee`), the exit's does not.
      */
     runup?: number;
     drawdown?: number;
+    /** The same as a percentage of the entry value plus the entry commission, in the symbol's currency. */
+    runupPercent?: number;
+    drawdownPercent?: number;
     /** Commission charged on the round turn, already deducted from `pnl`. */
     commission?: number;
+    /** The entry commission of the trade's share, in the symbol's currency: `profit_percent` divides by the entry value plus it. */
+    entryCommission?: number;
     /**
      * `strategy.closedtrades.exit_id` and `.exit_comment`, as TradingView
      * names them: the exit's own id, "Close entry(s) order <entry>" for
@@ -98,6 +105,8 @@ export interface EquityPoint {
 /** One entry still open inside a position. See Position.entries. */
 export interface OpenEntry {
     id: string;
+    /** The entry order's `comment`; the order id answers when there is none. */
+    comment?: string;
     /** Still open, and as filled. `qty_percent` exits are a share of `opened`. */
     qty: number;
     opened: number;
@@ -110,6 +119,24 @@ export interface OpenEntry {
     uid?: string;
     /** When it filled, in the broker's order sequence (Broker.nextSeq): its exits' units are created then. */
     seq?: number;
+    /** Opened by a frozen exit's fill beyond the position it was to close (see `Broker.fillExitHit`). */
+    byExit?: boolean;
+    /**
+     * The trade's own excursion since its fill, per unit and already in the strategy's currency
+     * (`Context.advanceExcursion`): the largest favourable and adverse move from `price`, and the
+     * currency rate of the bar each was reached on. `rate` is the rate of the bar it filled on.
+     * What a partial exit leaves behind keeps them.
+     */
+    best?: number;
+    bestRate?: number;
+    worst?: number;
+    worstRate?: number;
+    rate?: number;
+    /** Where on the bar `exBar` the excursion has been measured to (see `Context.advanceExcursion`). */
+    exBar?: number;
+    exAt?: number;
+    /** Where on the bar `exBar` the entry filled; unlike `exAt` it never moves (see `Context.startExcursion`). */
+    fillPoint?: number;
 }
 
 export interface Position {
@@ -167,6 +194,12 @@ export interface Position {
      * harness_strategy_exit_mix and harness_strategy_pyr3 phase d).
      */
     ledger?: Record<string, { qty: number; opened: number }>;
+    /**
+     * Each entry fill of the position and what of it no order has sold yet: an exit's unit sells from its own
+     * trade's fill whatever trades its fill closed, other orders from the trades they close. `pyramiding` counts
+     * the fills with something left (see `Broker.pyramidCount`).
+     */
+    fills?: Array<{ uid: string; id: string; left: number }>;
 }
 
 /**
@@ -370,9 +403,9 @@ interface RuntimeSnapshot {
     cash: number;
     trades: Trade[];
     equityLen: number;
-    positionRunup: number;
-    positionDrawdown: number;
     maxContractsHeld: number;
+    maxContractsHeldLong: number;
+    maxContractsHeldShort: number;
     commissionPaid: number;
     filledOrderCount: number;
     netProfitSum: number;
@@ -385,7 +418,17 @@ interface RuntimeSnapshot {
     drawings: Map<string, Drawing>;
     drawingOrder: Map<Drawing["kind"], string[]>;
     drawingCounter: number;
+    /** The `var` sites initialised so far: one first reached during a re-run bar is not, once rolled back. */
+    varInitialised: Set<string>;
+    /** The contents of every collection and object a `var` holds, to put back into the same objects. */
+    held: HeldContents[];
 }
+
+/** A collection or object a `var` holds, and a copy of what it held (see `captureHeld`). */
+type HeldContents =
+    | { obj: any[]; kind: "array"; data: any[] }
+    | { obj: Map<any, any>; kind: "map"; data: Array<[any, any]> }
+    | { obj: Record<string, any>; kind: "object"; data: Record<string, any> };
 
 /**
  * A v4 drawing object (line, label, box, table).
@@ -442,6 +485,11 @@ export function parseCallPosition(id: string): RegExpExecArray | null {
     return null;
 }
 
+/** TradingView's RE10041; `typeName` is the na object's declared type when the transpiler knows it. */
+function naFieldError(name: string, typeName?: string): Error {
+    return new Error(`Cannot access the '${typeName ? typeName + "." : ""}${name}' field of an undefined object. The object is 'na'.`);
+}
+
 function plainValue(v: any): any {
     if (v instanceof Series) return v.valueOf();
     if (Array.isArray(v)) return v.map(plainValue);
@@ -473,6 +521,12 @@ export interface Drawing {
     /** The bar the drawing was created on. */
     bar: number;
     props: Record<string, any>;
+    /**
+     * Drawn by an imported library's own top-level code (its demo). It exists for
+     * the library's reads and writes, but TradingView never shows it in the
+     * importing script and it does not count against max_*_count.
+     */
+    libraryDemo?: boolean;
 }
 
 /**
@@ -569,6 +623,8 @@ class CallStack {
     get length(): number { return this.ids.length; }
     /** The innermost id. */
     get top(): string | undefined { return this.ids[this.ids.length - 1]; }
+    /** The outermost id. */
+    get bottom(): string | undefined { return this.ids[0]; }
     /** The whole stack joined with "/", "" when empty. */
     get path(): string { return this.keys.length > 0 ? this.keys[this.keys.length - 1] : ""; }
 
@@ -622,6 +678,10 @@ const EMPTY_NAMES: Set<string> = new Set();
 const BASE_SERIES: Set<string> = new Set(
     ["open", "high", "low", "close", "volume", "time", "bar_index"].map((n) => `opsv2_${n}`),
 );
+/** Built-ins a v4+ function body reads by bar, not per call site (`Context.isCallSiteBuiltin`). */
+const BAR_SERIES: Set<string> = new Set(["open", "high", "low", "close", "volume", "time"]);
+/** ...and, from v5, these too. */
+const V5_BAR_SERIES: Set<string> = new Set(["hl2", "hlc3", "ohlc4", "hlcc4", "time_close"]);
 
 export class Context {
     // 1. Internal Execution State (Private)
@@ -683,6 +743,19 @@ export class Context {
     /** The running user function's parameter names (its `__params`), to tell `p[n]` on a parameter from `close[n]`. */
     private paramNames: string[] | null = null;
     private frameParamNames: (string[] | null)[] = [];
+    /**
+     * The running call's per-call-site history records, by series (`callSiteRecord`): null for a series read by bar.
+     * Made on the call's first `[]` and dropped when it returns, so the record's key and the rule that picks it are
+     * worked out once per call and series, not on every read (PR #46 review: a 21-step loop of `bar_index[i]` in a
+     * function ran 1.8x slower).
+     */
+    private siteRecs: Map<any, any> | null = null;
+    private frameSiteRecs: (Map<any, any> | null)[] = [];
+
+    /** Is code at script scope running (no user function's frame around it)? */
+    public atScriptScope(): boolean {
+        return this.seriesScope === "";
+    }
 
     /** A series key in the frame that is running — the plain name at script scope. */
     private scoped(name: string): string {
@@ -691,6 +764,8 @@ export class Context {
     private states: Map<string, any> = new Map();
     // Committed baseline for the forming live bar (P3). Null outside live ticks.
     private committedSnapshot: RuntimeSnapshot | null = null;
+    /** A forming bar is being re-ticked: its series are rolled back to the point `committedSnapshot` took. */
+    public get isForming(): boolean { return this.committedSnapshot !== null; }
 
     // 2. Series Registry
     // Key = Variable Name (e.g. "opsv2_close", "opsv2_myVar")
@@ -763,6 +838,8 @@ export class Context {
     public timezone: string = "UTC";
     public pointvalue: number = 1;
     public sessionSpec: string = "regular";
+    /** `syminfo.session` of a requested ticker built with a session (`ticker.new(..., session.extended)`). */
+    public sessionType: string | undefined;
 
     // v6 additions. The defaults are those of the same US equity the rest
     // assume: whole shares, no ISIN on record, not a continuous future.
@@ -771,6 +848,8 @@ export class Context {
     public mincontractSupplied: boolean = false;
     public isin: string = "";
     public currentContract: string | null = null;
+    /** CFTC code of a futures symbol (`syminfo.cftc_code`); na when the host declares none. */
+    public cftcCode: string | null = null;
 
     /** The live quote, for `bid` / `ask` (v6). Not in an OHLCV bar. */
     public bid: number = NaN;
@@ -831,8 +910,9 @@ export class Context {
         symbol?: string; mintick?: number; currency?: string; basecurrency?: string;
         description?: string; type?: string; root?: string; timezone?: string;
         pointvalue?: number; session?: string;
-        mincontract?: number; isin?: string; current_contract?: string;
+        mincontract?: number; isin?: string; current_contract?: string; cftc_code?: string;
     }): void {
+        if (info.cftc_code !== undefined) this.cftcCode = String(info.cftc_code);
         if (info.mincontract !== undefined) { this.mincontract = Number(info.mincontract); this.mincontractSupplied = true; }
         if (info.isin !== undefined) this.isin = String(info.isin);
         if (info.current_contract !== undefined) this.currentContract = String(info.current_contract);
@@ -927,6 +1007,13 @@ export class Context {
      * that draw their labels and tables under it drew nothing.
      */
     public realtimeBars: number = 0;
+
+    /**
+     * In a requested context: the open times of its bar that holds the chart's last bar, and of the last one that
+     * is settled history (the one before, when the chart has a realtime bar). `barstate.islast` and
+     * `islastconfirmedhistory` read them there (see mtf.ts).
+     */
+    public securityTail: { last: number; confirmed: number } | undefined = undefined;
 
     /** Bar index of the last bar the script may treat as settled history. */
     public get lastConfirmedHistoryIndex(): number {
@@ -1054,6 +1141,8 @@ export class Context {
      */
     public drawings: Map<string, Drawing> = new Map();
     private drawingCounter: number = 0;
+    /** Ids of drawings deleted by the script or evicted by the cap: `na()` is true for them (see isGoneDrawingId). */
+    private goneDrawings = new Set<string>();
 
     /** Live ids per kind, oldest first, so the cap below can evict in O(1). */
     private drawingOrder: Map<Drawing["kind"], string[]> = new Map();
@@ -1107,9 +1196,64 @@ export class Context {
         linefill: 50,
     };
 
+    /**
+     * Is an imported library's own top-level code running (its demo), with no frame
+     * of the importing script around it? The outermost call id then carries the
+     * import's location tag (`table.new@L310:C4@VC`).
+     */
+    public inLibraryTopLevel(): boolean {
+        return /@L\d+:C\d+@/.test(this.callStack.bottom ?? "");
+    }
+
+    /**
+     * TradingView's limits on an x placed by bar index, checked when a drawing is created or moved:
+     * RE10020 "Objects positioned using xloc.bar_index cannot be drawn further than 500 bars into the
+     * future." and RE10026 "Bar index value of the `x1` argument (97) in `line.new()` is too far from
+     * the current bar index. Try using `time` instead." (more than 10000 bars back: captures at
+     * bar 10098 / x 97, bar 16691 / x 6690 error; none closer).
+     */
+    public checkDrawingX(kind: string, props: Record<string, any>, method: string, only?: string[]): void {
+        // Only on the chart's own bars: a requested context (runInContext) counts its own bars.
+        if (props.xloc !== "bar_index" || this.main) return;
+        const keys = only ?? (kind === "line" ? ["x1", "x2"] : kind === "label" ? ["x"] : kind === "box" ? ["left", "right"] : []);
+        const ARG: Record<string, string> = { x1: "x1", x2: "x2", x: "x", left: "left", right: "right" };
+        for (const k of keys) {
+            const x = props[k];
+            if (typeof x !== "number" || !Number.isFinite(x)) continue;
+            // Measured from the chart's LAST bar, not the current one (probes vprobe-errorsE: a line 501
+            // bars ahead of bar 100 runs clean; on the last bar it is RE10020).
+            if (x - this.lastBarIndex > 500)
+                throw new Error("Objects positioned using xloc.bar_index cannot be drawn further than 500 bars into the future.");
+            if (this.currentBarIndex - x > 10000)
+                throw new Error(`Bar index value of the \`${ARG[k]}\` argument (${x}) in \`${method}()\` is too far from the current bar index. Try using \`time\` instead.`);
+        }
+    }
+
+    /** Depth of imported-library top-level code being run: its drawings are not kept (see `muteDrawings`). */
+    private mutedDrawings = 0;
+
+    /**
+     * An imported library's top-level code (not its exported functions) runs between `muteDrawings(1)` and
+     * `muteDrawings(-1)`: a drawing it makes gets an id but is never registered, like one the cap has evicted.
+     */
+    public muteDrawings(delta: number): void {
+        this.mutedDrawings = Math.max(0, this.mutedDrawings + delta);
+    }
+
+    /** The lines of every linefill the script deleted, by linefill id. */
+    public readonly deletedLinefills = new Map<string, { line1: any; line2: any }>();
+
     /** Registers a drawing and returns its id, evicting the oldest past the cap. */
     public newDrawing(kind: Drawing["kind"], props: Record<string, any>): string {
+        this.checkDrawingX(kind, props, `${kind}.new`);
         const id = `${kind}_${this.drawingCounter++}`;
+        // An imported library's top-level code (no frame of the importing script
+        // around it: the outermost call id carries the import's location tag).
+        if (this.inLibraryTopLevel()) {
+            this.drawings.set(id, { id, kind, bar: this.currentBarIndex, props, libraryDemo: true });
+            return id;
+        }
+        if (this.mutedDrawings > 0) return id;
         this.drawings.set(id, { id, kind, bar: this.currentBarIndex, props });
 
         const order = this.drawingOrder.get(kind) ?? [];
@@ -1117,40 +1261,32 @@ export class Context {
         this.drawingOrder.set(kind, order);
 
         const limit = this.drawingLimits[kind];
-        if (limit !== undefined && order.length > limit + 5) {
-            if (this.profile.version >= 5) {
-                this.evictDrawings(order, limit);
-            } else {
-                // The same bookkeeping `deleteDrawing` uses: shifting the ids
-                // off the queue and out of `drawings` together.
-                while (order.length > limit) {
-                    this.drawings.delete(order.shift()!);
-                }
-            }
-        }
+        if (limit !== undefined && order.length > limit + 5) this.evictDrawings(order, limit);
 
         return id;
     }
 
     /**
-     * v5 and v6: who goes when a kind passes `limit + 5`.
+     * Who goes when a kind passes `limit + 5`.
      *
      * Measured on TradingView (dev-docs/tv-parity/_probes/version-scope/
      * v6-gc-order-1, -2, -3 and v5-gc-order, limit 10; golden test
-     * tests/v6/runtime/drawing_eviction_tv.test.ts):
+     * tests/v6/runtime/drawing_eviction_tv.test.ts; _probes/r2d-2026-12 gc2, gc3, gc4):
      *
      *   - A drawing a `var` / `varip` variable holds RIGHT NOW is never
-     *     evicted. One held only inside an array is not protected. UDT fields,
-     *     maps and plain variables were not probed and are treated as not
-     *     protected.
+     *     evicted. One held only inside an array is not protected (v4 too:
+     *     gc-var-v4). UDT fields, maps and plain variables were not probed
+     *     and are treated as not protected.
      *   - On a historical bar the oldest unprotected drawings go, whatever bar
      *     they were drawn on, until the count is `limit`.
-     *   - On the realtime bar a pass first removes unprotected drawings from
-     *     EARLIER bars, oldest first, and stops there, even with the count
-     *     still above `limit`. Only a pass that finds no such drawing removes
-     *     the current bar's own, oldest first, down to `limit`.
-     *
-     * v4 and earlier were not probed and keep the plain oldest-first cut.
+     *   - On the live bar, its load pass included, a pass first removes
+     *     unprotected drawings from EARLIER bars, oldest first, and stops
+     *     there, even with the count still above `limit`. Only a pass that
+     *     finds no such drawing removes the current bar's own, oldest first,
+     *     down to `limit`. 61 lines a bar at limit 50: after each line.new the
+     *     live bar logs ...,54,55,50,51,52,53,54,55,54,55,50,... and ends with
+     *     its newest 55, in the load pass (isrealtime false) as on the ticks,
+     *     v4, v5 and v6 alike (gc2-n61-v6, gc2-n61-v5, gc2-n61-v4).
      */
     private evictDrawings(order: string[], limit: number): void {
         const protectedIds = this.varHeldDrawings();
@@ -1160,12 +1296,13 @@ export class Context {
                 const d = this.drawings.get(order[i]);
                 if (d && (protectedIds.has(d.id) || !candidate(d))) { i++; continue; }
                 this.drawings.delete(order[i]);
+                this.goneDrawings.add(order[i]);
                 order.splice(i, 1);
                 removed = true;
             }
             return removed;
         };
-        if (this.is_realtime) {
+        if (this.is_realtime || this.load_pass) {
             const now = this.currentBarIndex;
             if (evict(d => d.bar < now, true)) return;
         }
@@ -1183,6 +1320,17 @@ export class Context {
     }
 
     /**
+     * Is `v` the id of a drawing this script made that is gone now: deleted by the script (or by the
+     * cap)? `na()` is true for such an id on TradingView: `line.delete(l)` then `if na(l)` makes a new
+     * line (probe r4e6-2026-12 q3_delna_v4..v6: lines, labels and boxes). Only ids that were really
+     * removed count: a plain string that merely looks like one is not na (`na("label_0")` is false,
+     * probe r4rev-2026-12 c_str_v5/v6).
+     */
+    public isGoneDrawingId(v: unknown): boolean {
+        return typeof v === "string" && this.goneDrawings.has(v) && !this.drawings.has(v);
+    }
+
+    /**
      * Removes a drawing, keeping the eviction queue in step.
      *
      * Deleting straight out of `drawings` would leave the id in `drawingOrder`,
@@ -1192,9 +1340,24 @@ export class Context {
     public deleteDrawing(id: any): void {
         const key = String(id instanceof Series ? id.valueOf() : id);
         const drawing = this.drawings.get(key);
-        if (!drawing) return;
+        if (!drawing) {
+            // A line the garbage collector already removed: its linefills still go (TradingView probe
+            // vprobe-drawings2-2026-12 lfz_v5/v6).
+            if (/^line_\d+$/.test(key)) {
+                for (const [fillId, fill] of [...this.drawings]) {
+                    if (fill.kind === "linefill"
+                        && (String(fill.props.line1) === key || String(fill.props.line2) === key)) {
+                        this.deleteDrawing(fillId);
+                    }
+                }
+            }
+            return;
+        }
 
         this.drawings.delete(key);
+        this.goneDrawings.add(key);
+        // A deleted linefill still answers get_line1/get_line2 (TradingView probe vprobe-drawings-2026-12 lfdel_v5/v6).
+        if (drawing.kind === "linefill") this.deletedLinefills.set(key, { line1: drawing.props.line1, line2: drawing.props.line2 });
         const order = this.drawingOrder.get(drawing.kind);
         if (order) {
             const at = order.indexOf(key);
@@ -1229,15 +1392,20 @@ export class Context {
      * `ctx.new_var` exactly as a number is, so `p.x` reaches this with the
      * wrapper rather than the object.
      *
-     * A missing field, or a read through `na`, gives `na` rather than throwing.
-     * Pine's type checker catches a misspelt field at COMPILE time and this
-     * engine does not model field types, so throwing here would turn a
-     * legitimate `na` object — the state every UDT variable starts in — into a
-     * crash.
+     * A read through `na` is a runtime error, as on TradingView (RE10041, probes b9_* of
+     * vprobe-open-2026-12). A missing field of a real object gives `na`: Pine's type
+     * checker catches a misspelt field at COMPILE time and this engine does not model
+     * field types.
      */
-    public field(target: any, name: string): any {
+    public field(target: any, name: string, typeName?: string): any {
         const o = target instanceof Series ? target.valueOf() : target;
-        if (o === null || o === undefined || typeof o !== "object") return NaN;
+        if (o === null || o === undefined || typeof o !== "object") {
+            // An imported library's own top-level code (its demo) does not stop the importing script: TradingView
+            // ran a script importing RezzoRedPriest/signalLib_yashgode9/1, whose top level reads `zee1.time` of
+            // an na point on the first bar (3565050c, d92bb85b; see `runtime.error`, which is muted there too).
+            if (this.mutedDrawings > 0) return NaN;
+            throw naFieldError(name, typeName);
+        }
         const v = (o as any)[name];
         return v === undefined ? NaN : v;
     }
@@ -1269,14 +1437,17 @@ export class Context {
         return value instanceof Series ? value.valueOf() : value;
     }
 
-    public setField(target: any, name: string, value: any): any {
+    /** `obj.field[n]`: the field of the object n bars ago, which may be na (TradingView raises no RE10041 there). */
+    public fieldHist(target: any, name: string): any {
         const o = target instanceof Series ? target.valueOf() : target;
-        if (o === null || o === undefined || typeof o !== "object") {
-            throw new Error(
-                `cannot set field '${name}': the object is na. Construct it first ` +
-                `(e.g. 'p = Point.new()').`,
-            );
-        }
+        if (o === null || o === undefined || typeof o !== "object") return NaN;
+        const v = (o as any)[name];
+        return v === undefined ? NaN : v;
+    }
+
+    public setField(target: any, name: string, value: any, typeName?: string): any {
+        const o = target instanceof Series ? target.valueOf() : target;
+        if (o === null || o === undefined || typeof o !== "object") throw naFieldError(name, typeName);
         (o as any)[name] = value instanceof Series ? value.valueOf() : value;
         return (o as any)[name];
     }
@@ -1320,6 +1491,18 @@ export class Context {
      * `__builtin`, an array by its first element, a number as int or float —
      * and the best wins; a tie goes to the first declared.
      */
+    /** Set by `unusedRequest` for the security() call it wraps; security() reads and clears it on entry. */
+    public unusedRequestCall = false;
+
+    /**
+     * A security() call whose result nothing reads: TradingView drops the request, so its timeframe is never
+     * checked (probes v2-v6, 2026-12). Kept out of the call's arguments so the built-in's signature stays Pine's.
+     */
+    public unusedRequest<T>(call: () => T): T {
+        this.unusedRequestCall = true;
+        try { return call(); } finally { this.unusedRequestCall = false; }
+    }
+
     public pickOverload(name: string, args: any[], candidates: Array<[Function, number, number, Array<string | null>]>): Function | null {
         const last = args[args.length - 1];
         const kwargs = last && typeof last === "object" && !Array.isArray(last) && last.constructor === Object
@@ -1331,6 +1514,15 @@ export class Context {
         const names = kwargs ? Object.keys(last).map(k => k.replace(/^opsv\d*_/, "")) : [];
         const fitting = candidates.filter(c => count >= c[1] && count <= c[2]
             && names.every(n => !Array.isArray((c[0] as any).__params) || (c[0] as any).__params.includes(n)));
+        // No declaration takes this many arguments, and the receiver is a built-in array, matrix, map or drawing that
+        // no declared receiver takes: the built-in method. Alien_Algorithms/PineCanvas/1 exports
+        // `get(ValueField self, int row, int column)`, and its own `lookup.get(key)` on a map<int, int> read the
+        // map as a ValueField (ed694af3; probe r4e8-2026-12/b7 ov, v5 and v6).
+        if (fitting.length === 0 && positional > 0) {
+            const receiver = args[0] instanceof Series ? args[0].valueOf() : args[0];
+            if (valueType(receiver) !== null && Context.receiverNamespace(receiver) !== null
+                && !candidates.some(c => c[3][0] === null || c[3][0] === undefined || typeFit(c[3][0]!, receiver) >= 0)) return null;
+        }
         const pool = fitting.length > 0 ? fitting : candidates;
         let best = pool[0], bestScore = -Infinity;
         for (const c of pool) {
@@ -1348,7 +1540,26 @@ export class Context {
             const receiverFits = fitting.some(c => c[3][0] === null || typeFit(c[3][0]!, args[0]) >= 0);
             if (!receiverFits) return null;
         }
+        // An na receiver of no known type, with every declaration taking a typed receiver, and a name a drawing
+        // also answers (`delete`, `set_*`): an untyped helper's `this.object.delete()` on an na `line` field. It is
+        // the built-in's no-op, not the first declaration's field read through na (TradingView, v5/v6).
+        if (positional > 0 && valueType(args[0]) === null && Context.isNa(args[0] instanceof Series ? args[0].valueOf() : args[0])
+            && pool.every(c => c[3][0] !== null && c[3][0] !== undefined) && Context.drawingOnlyMethods().has(name)) return null;
         return best[0];
+    }
+
+    /**
+     * `x.size()` whose receiver type the emitter could not read, where an imported library exports a method of the
+     * name: the library's, unless the receiver is an array, matrix, map or drawing that no exported receiver takes.
+     * NeuraLib_Models' `size(PrioritizedReplayBuffer self)` took `model.blockArray.size()` (the model coming from
+     * another library's function), so a size read a field of the array and gave na.
+     */
+    public libraryOrBuiltin(id: string, at: string, fn: Function, receivers: string[], name: string, receiver: any, ...args: any[]): any {
+        const v = receiver instanceof Series ? receiver.valueOf() : receiver;
+        if (valueType(v) !== null && Context.receiverNamespace(v) !== null && !receivers.some(r => typeFit(r, v) >= 0)) {
+            return this.builtinMethod(at, receiver, name, ...args);
+        }
+        return this.call(id, fn, receiver, ...args);
     }
 
     /** Calls the overload a dispatcher picked, binding keyword arguments by its own parameter names. */
@@ -1650,19 +1861,19 @@ export class Context {
      */
     public equityCurve: EquityPoint[] = [];
 
-    /**
-     * Excursion of the position currently open, in currency, reset when a
-     * position is opened from flat and read when it closes. Both are >= 0.
-     *
-     * Tracked on the Context rather than on the Position because they are
-     * measured across bars and the broker only ever sees one: by the time
-     * `closeAt` runs, the high the trade reached three bars ago is gone.
-     */
-    public positionRunup: number = 0;
-    public positionDrawdown: number = 0;
-
     /** The largest absolute position size held at any point in the run. */
     public maxContractsHeld: number = 0;
+    /** The same, for long and for short positions alone (`strategy.max_contracts_held_long/short`). */
+    public maxContractsHeldLong: number = 0;
+    public maxContractsHeldShort: number = 0;
+
+    /** Records a held position size into the three maxima. */
+    public noteContractsHeld(size: number): void {
+        const held = Math.abs(size);
+        if (held > this.maxContractsHeld) this.maxContractsHeld = held;
+        if (size > 0 && held > this.maxContractsHeldLong) this.maxContractsHeldLong = held;
+        if (size < 0 && held > this.maxContractsHeldShort) this.maxContractsHeldShort = held;
+    }
 
     /** Commission charged across the whole run, for the performance summary. */
     public commissionPaid: number = 0;
@@ -1685,6 +1896,8 @@ export class Context {
     public marketOrders: MarketOrder[] = [];
     /** Orders filled this run: entries and exits. See `Broker.countOrder`. */
     public filledOrderCount = 0;
+    /** The most orders a pre-v6 strategy may fill (TradingView RE10138); undefined: 9000. Set by `Session.setOrderLimit`. */
+    public orderLimit: number | undefined = undefined;
     /** The closed trades' profit, summed as they close, in order: `netProfit()` reads it instead of re-adding every trade. */
     public netProfitSum = 0;
 
@@ -1709,6 +1922,20 @@ export class Context {
     // part of `states`: it must survive live-tick rollback unchanged (HTF data
     // doesn't roll back when the LTF forming bar re-ticks).
     private htfStates: Map<string, any> = new Map();
+    // On the chart's context: the requested contexts that run the script once for several call sites (`joinRunGroup`).
+    private runGroups: Map<string, RunGroup> = new Map();
+    // On the chart's context: a request made from inside a requested context, asked the same way from several of them
+    // (`mtf.security`), is evaluated once: its requested context and the value it gave at each requested bar.
+    public sharedNested: Map<string, SharedNested> = new Map();
+    // On the chart's context: the symbol and timeframe each request call site asked for on the chart (`asOnChart`);
+    // null where the site asked for more than one.
+    private chartRequestArgs: Map<string, string | null> = new Map();
+    // On the chart's context: set when a requested-context run did not reach its call and the answer came from the thunk.
+    public ranWithoutHit = false;
+    // The call sites seen asking for each requested data set (`joinRunGroup`), kept for the script across the
+    // restarts of its history (each pass is a new context), so a later pass runs a group over what its sites need,
+    // which the first could not know when its first site's run began.
+    private learnedSites: Map<string, Set<number>> | null = null;
     // (symbol, resolution) pairs requested but not yet supplied — the session layer
     // fulfils these via the data-request pull protocol.
     public requestedSecurities: Set<string> = new Set();
@@ -1726,7 +1953,7 @@ export class Context {
      * profiles/ depends only on version.ts and nothing in runtime/, so this
      * import direction introduces no cycle.
      */
-    public readonly profile: LanguageProfile;
+    public profile: LanguageProfile;
 
     constructor(profile: LanguageProfile = DEFAULT_PROFILE) {
         this.profile = profile;
@@ -1756,6 +1983,7 @@ export class Context {
         // A `var` initialiser must run again on a fresh pass, or a re-run would
         // carry the previous pass's value in and never re-evaluate it.
         this.varInitialised.clear();
+        this.varipKeys.clear();
         this.varipSeries.clear();
         this.varSeries.clear();
 
@@ -1778,8 +2006,12 @@ export class Context {
         // Drawings are output too. Leaving them behind made `run()` accumulate
         // every drawing from every pass, with ids climbing across re-runs.
         this.drawings.clear();
+        this.mutedDrawings = 0;
         this.drawingOrder.clear();
         this.drawingCounter = 0;
+        this.goneDrawings.clear();
+        // Ids are reused after a reset: a stale entry would answer for a live linefill of the same id.
+        this.deletedLinefills.clear();
         // Logs are output for the same reason drawings are: a second pass that
         // inherited the first's lines would report every bar twice.
         this.logs = [];
@@ -1803,9 +2035,9 @@ export class Context {
         this.filledOrderCount = 0;
         this.equityCurve = [];
         this.resetDrawdownWalk();
-        this.positionRunup = 0;
-        this.positionDrawdown = 0;
         this.maxContractsHeld = 0;
+        this.maxContractsHeldLong = 0;
+        this.maxContractsHeldShort = 0;
         this.commissionPaid = 0;
         this.firstClose = NaN;
         this.lastClose = NaN;
@@ -1828,12 +2060,16 @@ export class Context {
 
         // 8. Reset MTF eval state (keep provided securityData — it's supplied input)
         this.htfStates.clear();
+        this.runGroups.clear();
+        this.sharedNested.clear();
+        this.chartRequestArgs.clear();
         this.requestedSecurities.clear();
         this.derivedSecurities.clear();
         this.chartBars = [];
         this.chartAhead = null;
         this.derivedSeries.clear();
         this.heikinAshi.clear();
+        this.chartTypes.clear();
 
         // 9. Forget what was learned about the previous script's call sites. The
         //    ids are positional (`ta.sma#3`), so a second script reuses them
@@ -1869,6 +2105,16 @@ export class Context {
             return idx >= 0 && idx < positional.length ? unwrap(positional[idx]) : undefined;
         };
 
+        // TradingView (v2 captures 79f61ef06f, cc30c90268, 8931a3dfab, 16c61847a2: `scale=true`): a compile error.
+        {
+            const sc = declared('scale');
+            if (sc !== undefined && sc !== null && !["scale.right", "scale.left", "scale.none"].includes(String(sc))) {
+                const e: any = new Error(`Invalid argument 'scale' in '${kind}' call. Possible values: [scale.right, scale.left, scale.none]`);
+                e.compileTime = true;
+                throw e;
+            }
+        }
+
         const arg = (name: string): any => {
             // A host override outranks the script, which is what makes the
             // settings dialog able to change a backtest without an edit.
@@ -1884,7 +2130,9 @@ export class Context {
         ] as const) {
             const n = Number(arg(name));
             if (arg(name) !== undefined && Number.isFinite(n) && n > 0) {
-                this.drawingLimits[kind] = Math.floor(n);
+                // max_boxes_count above 500 compiles on TradingView and keeps 500 (probe r3h b9: 1000 on v4, v5
+                // and v6 left 502 boxes, the 500..505 cycle); labels and lines above 500 are compile errors there.
+                this.drawingLimits[kind] = kind === 'box' ? Math.min(500, Math.floor(n)) : Math.floor(n);
                 // Linefills follow max_lines_count (TradingView: 500 kept with max_lines_count = 500,
                 // probes P1/P1b; 104 kept, saw 100..105, with max_lines_count = 100, Breakout Confluence Score).
                 if (kind === 'line') this.drawingLimits.linefill = Math.floor(n);
@@ -1903,10 +2151,15 @@ export class Context {
             this.scriptMeta = {
                 kind, title, shorttitle, overlay,
                 precision: arg('precision') !== undefined ? Number(arg('precision')) : undefined,
-                // indicator() here, strategy() below (capture n51); v4's study() was not probed.
-                ...(kind === 'indicator' && Number.isFinite(Number(arg('calc_bars_count'))) && Number(arg('calc_bars_count')) > 0
+                // indicator() here, strategy() below (capture n51); v4's study() too (TradingView probes r4e4-2026-12
+                // cbc4/cbc5/cbc6: study(calc_bars_count = 9999) has bar_index 9998 on the live bar, 10000 has 10000).
+                ...((kind === 'indicator' || this.profile.version >= 4) && Number.isFinite(Number(arg('calc_bars_count'))) && Number(arg('calc_bars_count')) > 0
                     ? { calc_bars_count: Math.floor(Number(arg('calc_bars_count'))) } : {}),
             };
+            // `indicator(timeframe = "")` / v4 `study(resolution = "")` runs the script in a request of the
+            // chart's own bars, made before any request in it (probes r2s-2026-12 k9 03, k10 04).
+            const res = arg('resolution');
+            if (res !== undefined && res !== null) this.noteChartTfRequest(String(this.symbol), String(res) === "" ? String(this.resolution) : String(res), []);
         } else {
             const num = (name: string, fallback?: number): number | undefined => {
                 const v = arg(name);
@@ -1916,6 +2169,11 @@ export class Context {
                 const v = arg(name);
                 return v !== undefined ? String(v) : undefined;
             };
+            // The constants' values typed as strings ("percent_of_equity", "cash", "fixed") are the same types: TradingView,
+            // v2 to v6 (_probes/r2t-2026-12/qtystr), default_qty_type = "percent_of_equity" with 50 on 100,000 buys 1.06659 at
+            // 46831.35, half the equity less the commission room, as strategy.percent_of_equity does; the engine bought 50.
+            const qtyType = (t?: string): string => t === undefined ? 'strategy.fixed'
+                : /^(fixed|cash|percent_of_equity)$/.test(t) ? `strategy.${t}` : t;
 
             this.scriptMeta = {
                 kind, title, shorttitle, overlay,
@@ -1924,7 +2182,8 @@ export class Context {
                     ? { calc_bars_count: Math.floor(Number(arg('calc_bars_count'))) } : {}),
                 calc_on_every_tick: Boolean(arg('calc_on_every_tick')),
                 calc_on_order_fills: Boolean(arg('calc_on_order_fills')),
-                currency: arg('currency') !== undefined ? String(arg('currency')) : undefined,
+                // currency.NONE ("NONE") and the empty string mean the symbol's own currency: kept as no currency.
+                currency: arg('currency') !== undefined && !['', 'NONE'].includes(String(arg('currency'))) ? String(arg('currency')) : undefined,
                 // Defaults are TradingView's own: one contract per order, no
                 // costs, 100% margin, orders filled on the next bar's open.
                 // The constants' own values, as `strategy.fixed` and friends
@@ -1936,8 +2195,15 @@ export class Context {
                 // equity. An explicit type without a value keeps 1 (unprobed).
                 ...(this.profile.version >= 6 && arg('default_qty_type') === undefined
                     ? { default_qty_type: 'strategy.percent_of_equity', default_qty_value: num('default_qty_value', 100) }
-                    : { default_qty_type: str('default_qty_type') ?? 'strategy.fixed', default_qty_value: num('default_qty_value', 1) }),
-                commission_type: str('commission_type') ?? 'commission.percent',
+                    : { default_qty_type: qtyType(str('default_qty_type')), default_qty_value: num('default_qty_value', 1) }),
+                // the constants' string values typed by hand ("percent", v3 65c5c439) are the same types:
+                // sizing left no commission room for "percent" (one contract step over TradingView on 4 of 21 trades).
+                // `strategy.cash` ("cash") is taken as cash per order: TradingView v3 to v6 (_probes/r3s-2026-12/commtype,
+                // commission_value = 30: 60 on every round trip of 2 contracts); "fixed", "percent_of_equity" and other
+                // strings do not compile at v6.
+                commission_type: ((t?: string) => t === undefined ? 'commission.percent'
+                    : t === 'cash' || t === 'strategy.cash' ? 'commission.cash_per_order'
+                    : /^(percent|cash_per_contract|cash_per_order)$/.test(t) ? `commission.${t}` : t)(str('commission_type')),
                 commission_value: num('commission_value', 0),
                 slippage: num('slippage', 0),
                 // v6 defaults both to 100; before v6 the default is 0, no margin at all (the
@@ -2036,6 +2302,26 @@ export class Context {
             return memo.result;
         }
 
+        // A symbol default is replaced by the host's resolver (or TradingView's tables, `Session.setTradingViewSymbols`),
+        // as TradingView renames it when the script is added: a bare one (`SPY` -> `BATS:SPY`, vprobe-open-2026-12
+        // c8_sym_*) and some that have an exchange (`NASDAQ:AAPL` -> `BATS:AAPL`, r4e10-2026-12 h1/j*).
+        // Not a default equal to the chart's own symbol: on TradingView it names the chart's own series in every version
+        // (probes r4rev-2026-12 aN, aA, v1-v6: on an NSE:NIFTY chart `input.symbol("NSE:NIFTY")` reads NSE_DLY:NIFTY, the
+        // chart's own tickerid there, and on NASDAQ:AAPL `"NASDAQ:AAPL"` reads BATS:AAPL, the chart's; requested volume
+        // equals the chart's in v1-v4), so here it stays the chart's symbol and is served from the chart's bars.
+        const written = defval;
+        // A requested context runs the script's inputs again: it answers with the chart context's resolver.
+        const root = this.main ?? this;
+        const resolver = root.symbolResolver;
+        if (type === "symbol" && resolver) {
+            const d = plainValue(defval);
+            if (typeof d === "string" && d !== "" && d !== String(root.symbol)) {
+                defval = resolver(d) ?? defval;
+                // Data a host supplied under the name the script wrote is still found (`dataKey`).
+                if (typeof defval === "string" && defval !== d) root.symbolAliases.set(defval, d);
+            }
+        }
+
         // Everything recorded here leaves the engine — a host reads `inputDefs`
         // to build its settings dialog, across a postMessage. And these values
         // come straight off the script, so
@@ -2049,6 +2335,7 @@ export class Context {
         // never true, so every option list silently fell back to its default.
         const plainMeta: Record<string, any> = {};
         for (const [k, v] of Object.entries(meta)) plainMeta[k] = plainValue(v);
+        if (written !== defval) plainMeta.defval = plainValue(defval);
 
         // If it's the dry run (first time seeing this), save the definition
         if (this.inputDefs.length < this.inputCounter) {
@@ -2070,7 +2357,7 @@ export class Context {
         const result = currentId in this.userInputs
             ? Context.constrainInput(raw, { ...plainMeta, defval: plainValue(defval) })
             : Context.constrainInput(raw, { ...plainMeta, minval: undefined, maxval: undefined, defval: plainValue(defval) });
-        this.inputMemo[n] = { defval, title, type, meta, userSet, userVal, result };
+        this.inputMemo[n] = { defval: written, title, type, meta, userSet, userVal, result };
         return result;
     }
 
@@ -2091,6 +2378,11 @@ export class Context {
     public inputOverridden(name: string): boolean {
         return (this.main ?? this).overriddenInputs[name] === true;
     }
+
+    /** Set by `Session.setSymbolResolver` / `setTradingViewSymbols`: replaces an `input.symbol` default (`BTCUSDT` -> `BINANCE:BTCUSDT`). */
+    public symbolResolver: ((bare: string) => string | undefined) | undefined = undefined;
+    /** Each symbol default the resolver qualified, to the symbol as the script wrote it (`BATS:SPY` -> `SPY`). */
+    public symbolAliases = new Map<string, string>();
 
     /** `registerInput`'s last answer for each input, by its position in the run. */
     private inputMemo: Array<{ defval: any; title: string; type: string; meta: Record<string, any>;
@@ -2195,8 +2487,15 @@ export class Context {
      *              dropped and recorded, like an unknown keyword.
      */
     private positionalForVersion(fname: string, params: readonly string[], positional: any[]): any[] {
-        const byName = this.profile.version >= 6 ? V6_POSITIONAL[fname]
-            : this.profile.version === 5 ? V5_POSITIONAL[fname] : undefined;
+        let byName = this.profile.version >= 6 ? V6_POSITIONAL[fname]
+            : this.profile.version === 5 ? V5_POSITIONAL[fname] : V4_POSITIONAL[fname];
+        // v5 `strategy.close_all("EOD")`: a string first is the comment, as at v6. TradingView v5
+        // (_probes/r3rev2-2026-12/closeall ca_v5) closes every position with the exit signal "EOD"; v2-v4 refuse it
+        // at compile time (the transpiler), and `strategy.close_all(true, "EXP")` keeps `when` first (r3s-2026-12/cab).
+        if (this.profile.version === 5 && fname === "strategy.close_all" && positional.length > 0) {
+            const first = positional[0] instanceof Series ? positional[0].valueOf() : positional[0];
+            if (typeof first === "string") byName = V6_POSITIONAL[fname];
+        }
         if (this.profile.version >= 6 || byName) {
             const order = byName;
             if (!order) return positional;
@@ -2221,6 +2520,73 @@ export class Context {
         return out;
     }
 
+    /**
+     * An exported function of a library written in another version than the script importing it: its body runs under
+     * the library's own version rules (TradingView probes vprobe-plots2-2026-12 libk, tfp: a v6 library under a v5
+     * script divides 15 / 16 as v6 and reads `timeframe.period` as "1D" on a daily chart, while the script reads "D").
+     * Anything that is not a function (a constant) is returned as is.
+     */
+    public withLibraryVersion(version: number, member: any): any {
+        if (typeof member !== "function") return member;
+        const profile = profileFor(version as any);
+        const self = this;
+        const wrapped = function (this: any, ...args: any[]) {
+            const outer = self.profile;
+            self.profile = profile;
+            try { return member.apply(this, args); } finally { self.profile = outer; }
+        };
+        Object.assign(wrapped, member);   // `__params`, read by `call` to place keyword arguments
+        return wrapped;
+    }
+
+    /** v4/v5 user-function call sites whose arguments are all const: call id -> 1, or 2 when only if the caller's call was. */
+    private constCallSites = new Map<string, number>();
+    /** Per call path: was the user-function frame opened there a const call? */
+    private constFrames = new Map<string, boolean>();
+
+    /** v1-v4 `rsi(x, y)` call sites whose y is a float by type: the two-averages overload (see ta.rsi). */
+    public floatYRsiSites = new Set<string>();
+    public noteFloatYRsi(ids: string[]): void { for (const id of ids) this.floatYRsiSites.add(id); }
+    /** Is the call running now one of `floatYRsiSites`? */
+    public inFloatYRsi(): boolean {
+        return this.floatYRsiSites.size > 0 && this.floatYRsiSites.has(this.callStack.top ?? "");
+    }
+
+    public noteConstCalls(rows: Array<[string, number]>): void {
+        for (const [id, flag] of rows) this.constCallSites.set(id, flag);
+    }
+
+    /**
+     * Inside a user function: was the call that opened this frame const (every argument const, one series or input
+     * argument spoils it for every parameter)? An untyped v4/v5 parameter divides as an int then (TradingView probes
+     * vprobe-plots3-2026-12 intp: `f(a) => a / 2`, `f(89)` is 44, `f3(89, close)` is 44.5).
+     */
+    public callIsConst(): boolean {
+        return this.constFrames.get(this.callStack.path) === true;
+    }
+
+    /** v4+ user-function call sites with a read-through parameter: call id -> [const-argument bits, [bit, caller parameters it needs]]. */
+    private paramConstSites = new Map<string, [number, Array<[number, number]>]>();
+    /** Per call path: the bitmask of the parameters whose argument was const at the call that opened the frame. */
+    private paramMasks = new Map<string, number>();
+
+    public noteParamConst(rows: Array<[string, number, Array<[number, number]>]>): void {
+        for (const [id, mask, deps] of rows) this.paramConstSites.set(id, [mask, deps]);
+    }
+
+    /**
+     * Inside a user function: was the argument of parameter `idx` const at the call that opened this frame? A parameter named
+     * like a built-in reads the built-in then and the parameter otherwise (v4 to v6, TradingView probes vprobe-final1-2026-12 pr, pk, pt).
+     */
+    public paramConst(idx: number): boolean {
+        return (((this.paramMasks.get(this.callStack.path) ?? 0) >> idx) & 1) === 1;
+    }
+
+    /** The built-in series or value `name` as the script's global scope sees it, when a parameter of that name hides it. */
+    public globalRead(name: string): any {
+        return (this as any).__sandbox?.[`${PREFIX}${name}`];
+    }
+
     public call(id: string, fn: Function, ...args: any[]) {
         // DIAGNOSTIC: If this triggers, the transpiler passed a null function reference
         if (typeof fn !== 'function') {
@@ -2228,12 +2594,27 @@ export class Context {
         }
 
         const identity = id; 
+        let constFrame = false;
+        if (this.constCallSites.size) {
+            const flag = this.constCallSites.get(id);
+            constFrame = flag === 1 || (flag === 2 && this.constFrames.get(this.callStack.path) === true);
+        }
+        const site = this.paramConstSites.size ? this.paramConstSites.get(id) : undefined;
+        const callerMask = site ? (this.paramMasks.get(this.callStack.path) ?? 0) : 0;
         const path = this.callStack.push(identity);
+        if (this.constCallSites.size) this.constFrames.set(path, constFrame);
+        if (site) {
+            let mask = site[0];
+            for (const [bit, need] of site[1]) if ((callerMask & need) === need) mask |= 1 << bit;
+            this.paramMasks.set(path, mask);
+        }
         let info = this.callIds.get(id);
         if (!info) {
-            this.callIds.set(id, info = { fname: removePrefix(extractFunctionName(id)), userFrame: id.includes("$fn_"), entry: undefined, resolved: false });
+            this.callIds.set(id, info = { fname: removePrefix(extractFunctionName(id)), userFrame: id.includes("$fn_") || id.startsWith("lib:"), entry: undefined, resolved: false });
         }
 
+        // An imported library's function is a user function too (`lib:` ids): its `var` state is per call
+        // site, as on TradingView (vprobe-open2 (b)).
         // A USER function's frame opens a series namespace; a built-in's does
         // not, because a built-in holds its state in a closure rather than in
         // `vars`. The emitter names every user function `<prefix>$fn_<name>`
@@ -2246,10 +2627,13 @@ export class Context {
             this.frameSeqs.push(this.frameSeq);
             this.frameSeq = ++this.frameSeqCounter;
             this.frameArgs.push(this.argSeries);
-            this.argSeries = args.filter((a) => a && typeof a.get === "function" && typeof a.id === "string");
+            this.argSeries = Context.argSeriesOf(args);
             this.frameParamNames.push(this.paramNames);
+            this.frameSiteRecs.push(this.siteRecs);
+            this.siteRecs = null;
             this.paramNames = Array.isArray((fn as any).__params) ? (fn as any).__params : null;
             if (args.length) this.noteCallBar();
+            if (this.paramNames && this.historyDeclared) this.recordParamArgs(this.paramNames, args);
         }
 
         // A BUILT-IN reached again on one bar overwrites that bar's slot
@@ -2400,6 +2784,9 @@ export class Context {
                             // v1-v4 spelled a few keywords differently; see
                             // V4_RENAMED_PARAMS.
                             if (this.profile.version < 5) cleanKey = V4_RENAMED_PARAMS[fname]?.[cleanKey] ?? cleanKey;
+                            // The maths functions' own keyword names (V5_KEYWORD_PARAMS); v4 `pow` already took `base`, `exponent`.
+                            else cleanKey = V5_KEYWORD_PARAMS[fname]?.[cleanKey] ?? cleanKey;
+                            if (this.profile.version < 5 && fname === "pow") cleanKey = POW_KEYWORD_PARAMS[cleanKey] ?? cleanKey;
                             // A parameter v6 ADDED to a function earlier versions
                             // share is not part of their signature: it is dropped
                             // and recorded below exactly as before it existed, so
@@ -2423,9 +2810,14 @@ export class Context {
                         info.plan = plan;
                     }
                     finalArgs = [...positionalArgs];
+                    // An input's default given both by position and by name takes the positional one:
+                    // `input(21, defval = 20)` is 21, `input(true, defval = false)` is true (TradingView v1 to v5,
+                    // _probes/r3s-2026-12/dupdef and _probes/r3a-2026-12/batch4 p8-a-indup; v6 refuses to compile it).
+                    const positionalWins = (fname === "input" || fname.startsWith("input.")) && this.profile.version < 6;
                     for (let k = 0; k < plan.keys.length; k++) {
                         const index = plan.indices[k];
                         if (index === -1) continue;
+                        if (positionalWins && index < positionalArgs.length && positionalArgs[index] !== undefined) continue;
                         while (finalArgs.length <= index) finalArgs.push(undefined);
                         finalArgs[index] = kwargs[plan.keys[k]];
                     }
@@ -2462,6 +2854,7 @@ export class Context {
                 this.frameSeq = this.frameSeqs.pop()!;
                 this.argSeries = this.frameArgs.pop()!;
                 this.paramNames = this.frameParamNames.pop() ?? null;
+                this.siteRecs = this.frameSiteRecs.pop() ?? null;
             }
             this.callStack.pop();
         }
@@ -2527,10 +2920,6 @@ export class Context {
         let entry = this.entries.get(name);
         if (entry === undefined && !this.entries.has(name)) {
             entry = viewFor(this.profile.version)[name] ?? REGISTRY[name];
-            // color.from_gradient truncates RGB on v5 and v6 (probed); v4 was not, and keeps rounding.
-            if (entry && name === "color.from_gradient" && this.profile.version === 4) {
-                entry = { ...entry, ref: legacyFromGradient };
-            }
             this.entries.set(name, entry);
         }
         return entry;
@@ -2763,6 +3152,9 @@ export class Context {
     /** Declaration sites whose initialiser has already run, keyed by @L:C. */
     private varInitialised: Set<string> = new Set();
 
+    /** `varip` declaration sites (scoped keys): their initialised mark survives a rollback, as their value does. */
+    private varipKeys: Set<string> = new Set();
+
     /** Series declared `varip`, exempt from intra-bar rollback. */
     private varipSeries: Set<string> = new Set();
 
@@ -2824,7 +3216,7 @@ export class Context {
         // one's empty slot and get na forever.
         const scopedName = this.scoped(name);
         const scopedKey = this.scoped(key);
-        if (ip) this.varipSeries.add(scopedName);
+        if (ip) { this.varipSeries.add(scopedName); this.varipKeys.add(scopedKey); }
         this.varSeries.add(scopedName);
 
         if (this.varInitialised.has(scopedKey)) {
@@ -2948,6 +3340,9 @@ export class Context {
                 return this.new_var(name, unwrapped);
             }
 
+            // An na object element is null, and Number(null) is 0: it then read as a value, so `na(x)` was
+            // false and `x.field` raised RE10041 (probes _probes/r3a-2026-12/e6, v5 and v6).
+            if (unwrapped === null || unwrapped === undefined) return this.new_var(name, NaN);
             const numVal = Number(unwrapped);
             return this.new_var(name, isNaN(numVal) ? NaN : numVal);
         });
@@ -2991,9 +3386,10 @@ export class Context {
      * is the only one maps accept.
      */
     public *forIn(collection: any, arity: number, at: string): Generator<[any, any]> {
-        const c = collection && typeof collection.valueOf === "function"
+        // An array.slice view reads its source first (TradingView, _probes/r3rev2-2026-12/slice5, slice6 readers).
+        const c = freshArray(collection && typeof collection.valueOf === "function"
             ? collection.valueOf()
-            : collection;
+            : collection);
 
         if (c instanceof Map) {
             if (arity !== 2) {
@@ -3028,17 +3424,72 @@ export class Context {
     }
 
     /**
+     * The emitted names the script reads the history of (`x[1]`), declared by the program prologue. Until a
+     * script declares, every series keeps all its history. See `keepsHistory`.
+     */
+    private historyReads = new Set<string>();
+    private historyDeclared = false;
+    public declareHistoryReads(names: string[]): void {
+        this.historyDeclared = true;
+        for (const n of names) this.historyReads.add(n);
+    }
+
+    /**
+     * Does the series `id` have to keep the objects (arrays, maps, matrices, UDTs) of past bars? Only a
+     * script variable that is subscripted somewhere does; the rest keep their current value only. Anything
+     * the emitter reads under a key it does not declare (anonymous, inlined, lazy and built-in series) keeps all.
+     */
+    public keepsHistory(id: string): boolean {
+        if (!this.historyDeclared) return true;
+        const tail = id.slice(id.lastIndexOf("$") + 1);
+        if (!tail.startsWith("opsv2_") || /^opsv2_(anon|inl|lazy|builtin)/.test(tail)) return true;
+        return this.historyReads.has(tail);
+    }
+
+    /**
+     * v1-v3 history limit (TradingView RE10008, 5000 bars; probes vprobe-errorsE-2026-12). TradingView grows a
+     * series' history buffer in steps: an offset that climbs bar by bar passes room for 4347 and the next step
+     * is 7032 bars, which is past the limit ("close[n]" errors on bar 4348 with 7032 bars back, while
+     * close[min(n, 4347)] is clean); a jump straight to an offset is allowed up to 5000 and errors with the offset
+     * itself above it. Only the 4348..7032 step is modelled: growth from a smaller room is not probed.
+     */
+    private legacyReach = new WeakMap<object, number>();
+    private checkLegacyHistory(target: any, id: string, offset: number): void {
+        offset = Number(offset);
+        if (!(offset > 0)) return;
+        const key: object | undefined = target && typeof target === "object" ? target : this.findSeries(id);
+        if (!key) return;
+        const reached = this.legacyReach.get(key) ?? 0;
+        if (offset <= reached) return;
+        this.legacyReach.set(key, offset);
+        let room = offset;
+        if (reached >= 4347 && offset > 4347 && offset <= 7032) room = 7032;
+        if (room > 5000)
+            throw new Error(`The script attempts to reference historical data that is too far from the current bar (${room} bars back). The history-referencing length for the expression must be a value between 0 and 5000.`);
+    }
+
+    /**
      * Universal History Accessor (Called by transpiled code: [])
      */
-    public get(target: any, offset: number, id: string): number {
-        // `x[na]` reads the current bar (TradingView capture, popular-author batch
-        // 2026-11-21, v6): an na offset is 0, whether it arrives as a number or a Series.
-        // v5 shares the rule; v4 and earlier were not probed and keep their old reading.
-        if (this.profile.version < 5) { /* unchanged */ }
-        else if (typeof offset !== "number") {
+    public get(target: any, offset: number, id: string, blockLocal: boolean = false): number {
+        // `x[na]` reads the current bar (TradingView captures: popular-author batch 2026-11-21 v6;
+        // vprobe-plots2-2026-12 fraco2 v1-v6): an na offset is 0 in every version, whether it
+        // arrives as a number or a Series. A fractional Series offset is truncated below.
+        if (typeof offset !== "number") {
             const o = offset !== null && offset !== undefined && typeof (offset as any).valueOf === "function" ? (offset as any).valueOf() : offset;
             offset = typeof o === "number" && !Number.isNaN(o) ? o : 0;
         } else if (offset !== offset) offset = 0;
+        if (this.profile.version < 4 && offset > 0) this.checkLegacyHistory(target, id, offset);
+        // TradingView RE10007: "Invalid number of bars back specified in the history-referencing operator.
+        // It accepts a value between 0 and 10000." (captures f85d4ad1c7: high[bar_index] at bar 10001;
+        // 93bc3e6274: close[bar_index] at bar 17110). Only the script's own `[]` is limited: the engine's
+        // reads (ta.obv and the other volume indicators catching up from bar 0, parameter history) call
+        // Series.get directly and are not.
+        if (offset > 10000) throw new Error("Invalid number of bars back specified in the history-referencing operator. It accepts a value between 0 and 10000.");
+        // A fractional offset reads the bar its integer part names: `int sh = len / 2 + 1` with
+        // input.int(21) holds 11.5 on TradingView, and `close[sh]` is `close[11]`
+        // (probe dev-docs/tv-parity/_probes/plots-2026-12/intdecl, v5).
+        if (typeof offset === "number" && offset % 1 !== 0 && Number.isFinite(offset)) offset = Math.trunc(offset);
         // Case A: Series Object (Duck Typing check for speed)
         // Case B: Raw Number (Expression) -> Fallback to Local History Lookup
         //
@@ -3059,11 +3510,14 @@ export class Context {
             ? series === target && this.argSeries.includes(series) && (this.isUserArgSeries(series) || this.namesParam(id))
             : target !== undefined && target !== null && typeof target !== 'object');
         // The call-site path returns here too, but through the bool rule below.
+        const site = !param && series && series === target && this.seriesScope !== "" ? this.callSiteRecord(series) : null;
         const found = param
             ? this.paramHistory(series ?? target, offset, id, series)
-            : series && series === target && this.seriesScope !== "" && this.isOuterUserSeries(series)
-                ? this.callSiteHistory(series, offset)
-                : series ? series.get(offset) : NaN;
+            : site
+                ? this.callSiteHistory(series, offset, site)
+                // A variable declared in an `if`/`switch` branch: its history moves on only when the branch runs
+                // (the emitter's `declaredInLocalBlock`).
+                : series ? (blockLocal ? series.getExec(offset) : series.get(offset)) : NaN;
 
         // v6, MG §"Boolean values cannot be na": "`[]` on a bool variable on
         // the first bar returns false in v6, not na." A bool series is
@@ -3092,6 +3546,33 @@ export class Context {
         return typeof id === "string" && !id.startsWith(this.seriesScope) && !BASE_SERIES.has(id)
             && !id.startsWith("opsv2_builtin_hist_")   // a built-in's history, kept every bar
             && !this.argSeries.includes(series);
+    }
+
+    /**
+     * A built-in variable read with `[]` in a function body whose history is kept per CALL SITE, as a
+     * script variable's is (`callSiteHistory`). TradingView probes r4e6-2026-12 q10_fnhist, q12_fnbuiltin
+     * and q15_fnbuiltin2 (a function called on 3 bars of every 7, `x[3]` in its body):
+     *   - v2 and v3: every built-in carries this way, `close` and `time` included;
+     *   - v4: open, high, low, close, volume and time are read by bar, the rest per call site
+     *     (`bar_index`, hl2, hlc3, ohlc4, tr, dayofmonth, hour);
+     *   - v5 and v6: hl2, hlc3, ohlc4, hlcc4 and time_close are read by bar too; `bar_index`, ta.tr, ta.obv,
+     *     dayofmonth, hour, minute, year, month, dayofweek and weekofyear stay per call site.
+     * A hoisted built-in's id carries its name after a `$` (`hoistBuiltinHistory`).
+     */
+    private isCallSiteBuiltin(series: any): boolean {
+        const id = series.id;
+        if (typeof id !== "string" || this.argSeries.includes(series)) return false;
+        let name: string;
+        if (id.startsWith("opsv2_builtin_hist_")) {
+            const at = id.indexOf("$");
+            if (at < 0) return false;
+            name = id.slice(at + 1);
+        } else if (BASE_SERIES.has(id)) name = id.slice(6);
+        else return false;
+        const v = this.profile.version;
+        if (v < 4) return true;
+        if (BAR_SERIES.has(name)) return false;
+        return !(v >= 5 && V5_BAR_SERIES.has(name));
     }
 
     /** `id` (`<frame>$opsv2_<name>`, as the emitter writes a history read) names a parameter of the running function. */
@@ -3152,9 +3633,9 @@ export class Context {
      */
     private paramHistory(arg: any, offset: number, id: string, fallback: any): any {
         offset = Context.plainOffset(offset);
-        const key = `${this.seriesScope}|phist|${id}`;
+        const key = `${this.seriesScope}|phist|${typeof id === "string" ? id.slice(id.lastIndexOf("$") + 1) : id}`;
         let rec = this.states.get(key);
-        if (!rec) this.states.set(key, rec = { seq: -1, bars: [], vals: [], max: 0 });
+        if (!rec) this.states.set(key, rec = { seq: -1, bars: [], vals: [], max: Context.PARAM_KEEP });
         if (offset > rec.max) rec.max = offset;
         if (rec.seq !== this.frameSeq) {
             rec.seq = this.frameSeq;
@@ -3187,15 +3668,96 @@ export class Context {
     }
 
     /**
+     * The series handed to a user function as arguments, keyword arguments included: `f(_source = raw)` makes
+     * `_source[1]` the parameter's history (the previous call's value) exactly as `f(raw)` does. Only the
+     * positional ones were counted, so a keyword argument read with `[]` in a branch fell to the outer-variable
+     * rule and returned the value from the last time the branch ran (TradingView probe _probes/r3h-2026-12/b3,
+     * v4-v6: `g(x = s, k = 3)` equals `g(s, 3)`; SimpleCryptoLife/HighTimeframeSampling's f_HTF_Float called with
+     * keyword arguments ran one higher-timeframe bar late).
+     */
+    private static argSeriesOf(args: any[]): any[] {
+        const isSeries = (a: any) => a && typeof a.get === "function" && typeof a.id === "string";
+        const out = args.filter(isSeries);
+        const last = args[args.length - 1];
+        if (last && typeof last === "object" && !Array.isArray(last) && last.constructor === Object) {
+            const keys = Object.keys(last);
+            if (keys.length && keys.every(k => k.startsWith(PREFIX))) for (const k of keys) if (isSeries(last[k])) out.push(last[k]);
+        }
+        return out;
+    }
+
+    /** Calls kept per parameter record before any `[]` has said how deep it reads (see `recordParamArgs`). */
+    private static PARAM_KEEP = 500;
+
+    /**
+     * On entry to a user function: the value each parameter read with `[]` somewhere was handed, when the
+     * argument is a plain value (an expression; a series argument keeps its own bar history), so `p[n]`
+     * sees every call of this site, not only the calls where a `[]` on it ran. TradingView probe
+     * _probes/r2s-2026-12 k8 (v1-v6): `g(x) => bar_index % 3 == 0 ? x[1] : -1.0` called on every bar with
+     * `close - 1` reads the previous bar's argument; the record of reads alone left it na.
+     */
+    private recordParamArgs(params: readonly string[], args: any[]): void {
+        const last = args[args.length - 1];
+        const kw = last && typeof last === "object" && !Array.isArray(last) && last.constructor === Object
+            && Object.keys(last).length > 0 && Object.keys(last).every(k => k.startsWith(PREFIX)) ? last : null;
+        const positional = kw ? args.length - 1 : args.length;
+        for (let i = 0; i < params.length; i++) {
+            const name = PREFIX + params[i];
+            if (!this.historyReads.has(name)) continue;
+            const value = i < positional ? args[i] : kw && Object.prototype.hasOwnProperty.call(kw, name) ? kw[name] : undefined;
+            if (value === undefined || value === null || typeof value === "object" || typeof value === "function") continue;
+            const key = `${this.seriesScope}|phist|${name}`;
+            let rec = this.states.get(key);
+            if (!rec) this.states.set(key, rec = { seq: -1, bars: [], vals: [], max: Context.PARAM_KEEP });
+            rec.seq = this.frameSeq;
+            const n = rec.bars.length - 1;
+            if (n >= 0 && rec.bars[n] === this.currentBarIndex) rec.vals[n] = value;
+            else { rec.bars.push(this.currentBarIndex); rec.vals.push(value); }
+            if (rec.bars.length > 2 * (rec.max + 2) + 16) {
+                const drop = rec.bars.length - (rec.max + 2);
+                rec.bars.splice(0, drop);
+                rec.vals.splice(0, drop);
+            }
+        }
+    }
+
+    /**
      * Called on entry to a user function for each outer variable it reads with
      * `[]`: records the variable once per CALL, so `v[n]` in a branch the call
      * does not take still counts that call (TradingView probe, popular-author
-     * batch 2026-11-21, v6; v5 shares it). v4 and earlier were not probed: unchanged.
+     * batch 2026-11-21, v6; v5 shares it). v3 and v4 do too: `f(n, c) => ... if c ... r := x[n]` called on every
+     * bar, the `if` taken every 50th bar, reads x n bars back, as v5 (_probes/r3a-2026-12 batch2 d-condhist, v3-v6).
      */
     public outerHistory(series: any, maxOffset: number): void {
-        if (this.profile.version >= 5 && series && typeof series.get === "function" && this.seriesScope !== "" && this.isOuterUserSeries(series)) {
-            this.callSiteHistory(series, maxOffset);
+        // A per-call-site built-in from v2 (probe r4e6-2026-12 q16_fnbranch_v2); a script variable from v3.
+        if (series && typeof series.get === "function" && this.seriesScope !== "") {
+            const rec = this.callSiteRecord(series, true);
+            if (rec) this.callSiteHistory(series, maxOffset, rec);
         }
+    }
+
+    /**
+     * The running call's history record for `series` when its `[]` reads per call site, else null: `get` takes an
+     * outer script variable (`isOuterUserSeries`) or a per-call-site built-in (`isCallSiteBuiltin`); `outerHistory`
+     * (`entry`) takes the outer variable only from v3. Both rules depend only on the series and the running frame,
+     * so the answer is kept for the rest of the call (`siteRecs`).
+     */
+    private callSiteRecord(series: any, entry = false): any {
+        let recs = this.siteRecs;
+        if (recs === null) recs = this.siteRecs = new Map();
+        let site = recs.get(series);
+        if (site === undefined) {
+            const outer = this.isOuterUserSeries(series), builtin = !outer && this.isCallSiteBuiltin(series);
+            let rec: any = null;
+            if (outer || builtin) {
+                const key = `${this.seriesScope}|hist|${series.id}`;
+                rec = this.states.get(key);
+                if (!rec) this.states.set(key, rec = { seq: -1, bars: [], vals: [], max: 0 });
+            }
+            site = { rec, atEntry: builtin || (outer && this.profile.version >= 3) ? rec : null };
+            recs.set(series, site);
+        }
+        return entry ? site.atEntry : site.rec;
     }
 
     /**
@@ -3210,11 +3772,8 @@ export class Context {
      * offset reads the previous call's value, 18 of 18 lines; the n-th-previous-
      * CALL reading gave 15 wrong lines).
      */
-    private callSiteHistory(series: any, offset: number): any {
+    private callSiteHistory(series: any, offset: number, rec: any): any {
         offset = Context.plainOffset(offset);
-        const key = `${this.seriesScope}|hist|${series.id}`;
-        let rec = this.states.get(key);
-        if (!rec) this.states.set(key, rec = { seq: -1, bars: [], vals: [], max: 0 });
         // The deepest offset this site has asked for: older entries can never be read.
         if (offset > rec.max) rec.max = offset;
         // Once per call: a second `v[k]` in the same call must not record again.
@@ -3273,6 +3832,7 @@ export class Context {
     ) {
         // A new bar — or a re-tick of this one — starts with nothing reached.
         this.forgetBarProgress();
+        this.pathFills = null;
 
         if (this.currentBarIndex === 0) this.firstBarTime = time;
         // Bar timestamps, indexed by bar. `strategy.closedtrades.*` records a
@@ -3282,7 +3842,8 @@ export class Context {
         // The bar itself, so `request.security()` on THIS symbol can be answered
         // from the chart's own series — see `getSecurityData`. Indexed rather
         // than pushed, so a re-tick of the same bar overwrites it.
-        this.chartBars[this.currentBarIndex] = { time, open, high, low, close, volume };
+        // A requested context reads the chart's data sets, not its own (`getSecurityData`).
+        if (this.main === null) this.chartBars[this.currentBarIndex] = { time, open, high, low, close, volume };
         // 1. Update Public Props
         this.time = time;
         this.open = open;
@@ -3331,9 +3892,8 @@ export class Context {
 
     /** Whether the script asked to be re-run after each order fill. */
     public get calcOnOrderFills(): boolean {
-        // TradingView evidence on v4 (version-scope/v4-cof), v5 (calc-on-fills) and v6 (v6-cof).
-        // The parameter does not exist before v4.
-        return this.profile.version >= 4 && Boolean((this.scriptMeta as any)?.calc_on_order_fills);
+        // TradingView honours it in every version: probes vprobe-trades-2026-12/cof (v1 to v6 alike).
+        return Boolean((this.scriptMeta as any)?.calc_on_order_fills);
     }
 
     /**
@@ -3341,53 +3901,92 @@ export class Context {
      * the bar's price path (segment index plus the share of it covered) the
      * last fill was, and the price there. Null otherwise.
      */
-    public intrabar: { cursor: number; price: number; startSize: number } | null = null;
-
-    /** The most times one bar is re-run after fills; TradingView's own limit is unknown. */
-    private static readonly MAX_FILL_RERUNS = 100;
+    public intrabar: { cursor: number; price: number; startSize: number; marginKey?: string } | null = null;
 
     /**
      * Runs one historical bar of a `calc_on_order_fills` strategy.
      *
-     * Each fill, in the order it happens along the bar's path, re-runs the
-     * script on the whole bar with `var` and series state put back to the bar's
-     * start (as a realtime tick does; `varip` keeps its value), while the broker
-     * keeps what filled. A market order the re-run places fills at once at the
-     * price of the fill that triggered it, and a limit or stop order it places
-     * can fill later on the same bar. The ordinary run comes last, and its
-     * effects are what the next bar sees. Verified on TradingView's probe
-     * calc-on-fills (dev-docs/tv-parity/_probes/calc-on-fills) and the 12/26-IT
-     * strategy (ENGINE-BUGS.md section 1).
+     * A historical bar is four ticks in path order: the open, the extreme nearer
+     * the open, the other extreme, the close. The script runs at most once per
+     * tick; the close tick is the ordinary run, always. A re-run happens at tick
+     * k (0, 1 or 2) when an order filled since the previous run, at a path
+     * position in (k-1, k]:
+     *  - orders carried from the previous bar that fill at the open (market
+     *    orders, or a gap through a stop or limit) give a re-run at tick 0;
+     *  - a market order a run at tick k places fills at once at that tick's
+     *    price, and that fill gives the re-run at tick k+1;
+     *  - a stop or limit order is matched along the path from the tick it was
+     *    placed at (already through: it fills at that tick's price) and gives a
+     *    re-run at the next tick at or after its fill; a fill after the second
+     *    extreme gives none, the close run sees it.
+     * Every run sees the whole bar (`barstate.isconfirmed`), with `var` and series
+     * state put back to the bar's start (as a realtime tick does; `varip` keeps
+     * its value) while the broker keeps what filled. The order a run places is
+     * sized at its fill price. With `process_orders_on_close` the close run's
+     * market orders fill at the close and give no re-run.
+     * Verified on TradingView, v1 to v6: probes vprobe-trades-2026-12/cof and
+     * calc-on-fills (dev-docs/tv-parity/_probes/).
      */
     public runBarWithFills(
         time: number, open: number, high: number, low: number, close: number, volume: number,
         exec: () => void,
     ): void {
         this.setBar(time, open, high, low, close, volume, true);
+        this.startPathFills();
         const broker = brokerFor(this);
-        this.intrabar = { cursor: 0, price: open, startSize: this.position.size };
+        const path = pathOf(open, high, low, close);
+        const ib = this.intrabar = { cursor: 0, price: open, startSize: this.position.size };
         let base: RuntimeSnapshot | null = null;
+        // One broker step, and the position it leaves where it fills (see pathFills).
+        const step = (upTo?: number): number | null => {
+            const at = broker.processIntrabarStep(upTo);
+            if (at !== null) this.notePathFill();
+            return at;
+        };
+        const fillMarket = (price: number) => { broker.fillMarketOrders(price); this.notePathFill(); };
+        // Fills every pending stop and limit order the path reaches no later than `upTo`.
+        const walkTo = (upTo: number): boolean => {
+            let any = false;
+            while (step(upTo) !== null) any = true;
+            return any;
+        };
         try {
-            const settle = (): boolean => {
-                const before = this.filledOrderCount;
-                if (this.marketOrders.length > 0) {
-                    broker.fillMarketOrders(this.intrabar!.price);
-                    if (this.filledOrderCount !== before) return true;
-                }
-                return broker.processIntrabarStep();
-            };
-            let more = settle();
-            for (let reruns = 0; more && reruns < Context.MAX_FILL_RERUNS; reruns++) {
+            // The orders the previous bar left fill at the open.
+            const before = this.filledOrderCount;
+            if (this.marketOrders.length > 0) fillMarket(open);
+            walkTo(0);
+            let next: number | null = null;
+            if (this.filledOrderCount !== before) next = 0;
+            else {
+                const at = step();
+                if (at !== null) { next = Math.max(0, Math.ceil(at - 1e-12)); if (next <= 2) walkTo(next); }
+            }
+            while (next !== null && next <= 2) {
+                const k: number = next;
                 if (!base) base = this.captureSnapshot();
                 else this.restoreSnapshot(base, true);
+                ib.cursor = k; ib.price = path[k];
                 exec();
-                more = settle();
+                const filled = this.filledOrderCount;
+                if (this.marketOrders.length > 0) fillMarket(path[k]);
+                walkTo(k + 1);
+                if (this.filledOrderCount !== filled) next = k + 1;
+                else {
+                    const at = step();
+                    next = at === null ? null : Math.max(k + 1, Math.ceil(at - 1e-12));
+                    // Every other order the path reaches before that tick fills before its re-run too.
+                    if (next !== null && next <= 2) walkTo(next);
+                }
             }
+            // Fills after the second extreme: no re-run, the close run sees them; the last walk also carries
+            // every trail's peak to the end of the bar.
+            if (next !== null) while (step() !== null) { /* fill */ }
             if (base) this.restoreSnapshot(base, true);
         } finally {
             this.intrabar = null;
         }
         exec();
+        broker.settleRiskCloseAtBarEnd();
     }
 
     /** The bar `fillMarketOrders` last ran on, so a re-tick does not refill. */
@@ -3454,6 +4053,8 @@ export class Context {
 
     public registerPlot(data: PlotData) {
         if (this.isLibraryTopLevelOutput()) return;
+        // The script's run in a requested context (`runInContext`) plots nowhere: its plots are never output.
+        if (this.contextRun !== null) return;
         data = this.plainPlotData(data);
         // 1. Get the Unique Call ID (Storage Key)
         // This ensures that "plot(close)" and "plot(open)" don't overwrite each other
@@ -3574,22 +4175,26 @@ export class Context {
         const before = this.scriptMeta?.kind === "strategy"
             ? { size: this.position.size, avg: this.position.avgPrice, cash: this.cash, n: this.trades.length, newComm: this.newEntryCommission() }
             : null;
-        if (this.marketOrders.length > 0) brokerFor(this).fillAtClose();
-        // After them: TradingView filled a scale-out market order at the close first and
-        // then the stop that took the rest (see `Broker.fillBreachedExitsAtClose`).
-        brokerFor(this).fillBreachedExitsAtClose();
+        // Every fill of these passes is at the close, where the bar's path ends (see `fillPos`).
+        this.fillAt = 3;
+        try {
+            if (this.marketOrders.length > 0) brokerFor(this).fillAtClose();
+            // After them: TradingView filled a scale-out market order at the close first and
+            // then the stop that took the rest (see `Broker.fillBreachedExitsAtClose`).
+            brokerFor(this).fillBreachedEntriesAtClose();
+            brokerFor(this).fillBreachedExitsAtClose();
+        } finally { this.fillAt = null; }
+        this.notePathFill();
         this.sampleEquity(before ?? undefined);
+        // The equity at this bar's close: what a max_cons_loss_days day settles with if the next bar opens a new day.
+        // The position is valued at the close on the tick: TradingView v6 (_probes/r2rev-2026-12/c6q b18, AAPL 1h,
+        // mintick 0.01): a long of 1000 bought at 337.98 with a 500 fee read strategy.equity 999540 at a 338.015
+        // close (999535 at the raw close), and bought at that close (filled at 338.02) it left the day unlost (c6h k10).
+        const rs = (this as any)._riskState;
+        if (rs) rs.close_equity = this.cash + this.openProfitAt(brokerFor(this).priceOnTick(this.close));
         this.currentBarIndex++;
     }
 
-    /**
-     * Records one equity point and advances the open position's excursion.
-     *
-     * Run at the END of a bar, after the script and the broker have both had
-     * it: an entry placed on this bar is already in `position`, and the high
-     * and low of the bar it filled on count towards its run-up, which is what
-     * TradingView reports.
-     */
     /**
      * Mark-to-market on the open position, at a price the caller names.
      *
@@ -3690,7 +4295,15 @@ export class Context {
         // 62529.9, max drawdown 480.38 = that bar's low 62049.52 against it).
         const forming = this.committedSnapshot !== null;
         const size = this.position.size;
-        visit(w, this.cash + (forming ? 0 : this.newEntryCommission()),
+        // A closed bar whose fills already changed the position (a reversal at the open, then a take-profit):
+        // the stretches of its path as the sampled curve will hold them, so the bar-start position's loss up
+        // to the first fill counts while the script reads it (TradingView, fx2 s1rev2 v2/v5: the
+        // strategy.max_drawdown plotted on such a bar already includes the old short's loss at the open).
+        if (!forming && !this.pathFills && this.barStartState.bar === this.currentBarIndex) {
+            const ph = this.drawdownPhases({ size, avg: this.position.avgPrice, cash: this.cash, n: this.trades.length, newComm: this.newEntryCommission() });
+            if (ph) { for (const [realized, worst] of ph) visit(w, realized, worst); return { drawdown: w.drawdown, percent: w.percent }; }
+        }
+        visit(w,this.cash + (forming ? 0 : this.newEntryCommission()),
             this.cash + this.openProfitAt(forming ? (size > 0 ? this.low : this.high) : this.adverseSinceEntry(size)));
         return { drawdown: w.drawdown, percent: w.percent };
     }
@@ -3715,8 +4328,7 @@ export class Context {
         if (size === 0 || this.position.entryBarIndex !== this.currentBarIndex) return whole;
         const fill = this.position.entries?.[0]?.price;
         if (fill === undefined || !Number.isFinite(fill)) return whole;
-        const path = Math.abs(this.high - this.open) <= Math.abs(this.open - this.low)
-            ? [this.open, this.high, this.low, this.close] : [this.open, this.low, this.high, this.close];
+        const path = pathOf(this.open, this.high, this.low, this.close);
         let k = -1;
         if (path[0] === fill) k = 0;
         else for (let i = 1; i < path.length && k < 0; i++) {
@@ -3731,20 +4343,253 @@ export class Context {
     private barStartState = { bar: -1, size: 0, avg: NaN, cash: 0, n: 0 };
 
     /**
+     * The position changes of a `calc_on_order_fills` bar along its price path, or null on any other bar:
+     * the state held from path position `pos` (0 = the open, 3 = the close) until the next entry. The
+     * excursion of a trade and the drawdown phases of the equity curve are measured on the stretch of the
+     * path between one fill and the next, not on the whole bar: TradingView's run-up and drawdown of a
+     * trade, and its max drawdown, count only the path between the trade's entry fill and its exit fill
+     * (G_cycle v3 to v6, 354 trades: run_up and drawdown of every one, max_drawdown 5556.86 and 11981.63;
+     * P_pyrx v1 to v6: 1562.01 and 3017.54).
+     */
+    private pathFills: { pos: number; size: number; avg: number; cash: number; n: number; newComm: number }[] | null = null;
+    /** Starts the path record of a `calc_on_order_fills` bar (see `runBarWithFills`). */
+    private startPathFills(): void {
+        if (this.scriptMeta?.kind !== "strategy") { this.pathFills = null; return; }
+        const S = this.barStartState.bar === this.currentBarIndex
+            ? this.barStartState : { size: this.position.size, avg: this.position.avgPrice, cash: this.cash, n: this.trades.length };
+        this.pathFills = [{ pos: 0, size: S.size, avg: S.avg, cash: S.cash, n: S.n, newComm: 0 }];
+    }
+
+    /** Where on the bar's path a fill happens now: the re-run's tick position, or the close after the run. */
+    private pathPosition(): number { return this.intrabar ? this.intrabar.cursor : 3; }
+
+    /** The bar's prices in the order the broker walks them: open, the extreme nearer the open, the other, close. */
+    private barPath(): number[] {
+        const { open, high, low, close } = this;
+        return pathOf(open, high, low, close);
+    }
+
+    /** The prices on the path from position `from` to `to`: both ends, and each vertex between them. */
+    private pathPoints(from: number, to: number): number[] {
+        const P = this.barPath();
+        const at = (x: number) => { const i = Math.min(3, Math.floor(x)); return i >= 3 ? P[3] : P[i] + (P[i + 1] - P[i]) * (x - i); };
+        const pts = [at(from)];
+        for (let k = 1; k <= 3; k++) if (from < k && k < to) pts.push(P[k]);
+        pts.push(at(to));
+        return pts;
+    }
+
+    /**
+     * The path position of the broker's fill happening now, when the broker knows it and no re-run says
+     * (see `fillPos`): the bar's close for the close-of-bar passes, the point a stop or limit is crossed.
+     */
+    public fillAt: number | null = null;
+
+    /**
+     * Where on the bar's path a fill happens now (0 = the open, 3 = the close): the point the broker named
+     * (`fillAt`), else the re-run's fill on a `calc_on_order_fills` bar, else the open, where the market
+     * orders of the bar before fill.
+     */
+    public fillPos(): number { return this.fillAt ?? (this.intrabar ? this.intrabar.cursor : 0); }
+
+    /**
+     * Each trade's own run-up and drawdown. An entry measures the best and the worst move from its own
+     * entry price, per unit and in the strategy's currency (each bar's move converted at that bar's rate,
+     * the largest kept), along the bar's path from its entry fill to its exit fill. The path is walked in
+     * pieces: the broker advances every open entry to a fill before an exit takes a share of it, and to
+     * the bar's close at its end. What a partial exit leaves behind keeps the entry's earlier extremes.
+     * TradingView, v1 to v6 (probes vprobe-excursion-2026-12: 5955 of 5970 trades of every capture).
+     */
+    private excursionAfter(e: OpenEntry, to: number): { best: number; bestRate: number; worst: number; worstRate: number; moved: boolean } {
+        const rate = e.rate ?? 1;
+        const out = { best: e.best ?? 0, bestRate: e.bestRate ?? rate, worst: e.worst ?? -Infinity, worstRate: e.worstRate ?? rate, moved: false };
+        // An entry carried into the bar meets its open too: the gap from the last close counts when it exits there.
+        const carried = e.exBar !== this.currentBarIndex;
+        const from = carried ? 0 : (e.exAt ?? 0);
+        // An entry filled at the close (process_orders_on_close, or a fill on the close tick) has the close as its
+        // tick: with slippage the fill is a tick or more worse than that close, and that counts (see below).
+        const atClose = !carried && from === 3;
+        if (to < from || (to === from && !carried && !atClose) || this.position.size === 0) return out;
+        // The entry's own fill point is not a sample: the drawdown counts the points after it.
+        const pts = this.pathPoints(from, to);
+        // An entry filled at the open (a market order of the bar before) has the open as its first tick: a
+        // trade that moved only in its favour from there still draws down by its entry commission (TradingView,
+        // fx2 s2open probes). A stop or limit filled inside the bar is not on a tick of its own.
+        // So does one filled at the close: a short sold at the close less one tick of slippage draws down that tick
+        // (TradingView, 3122c7a6: 2 at 76502.45 against a close of 76502.46, drawdown 1.02 = 0.02 + the fee 1).
+        if (!carried && from > 0 && !atClose) pts.shift();
+        // Fills of the bar that are ticks of this entry too, at their slipped prices:
+        // - an earlier partial close of the same entry, both sides: TradingView v6 (0054b47f, 4e6a16fb, a1a35d4e: a short's
+        //   margin call at the high + 2 ticks of slippage draws the rest of the short down to that fill, not to the high);
+        // - for a long, every other fill on its stretch of the bar: TradingView (_probes/r3s-2026-12/fillx, slippage 500.00):
+        //   v3 to v6 (a), close_all, then a long entered at that open, draws down to the close's fill at the open - 500
+        //   (e2940b6e, v6, likewise); v2 (c), a long held while a second long fills at the open + 500 runs up to that fill.
+        //   Not for a short: v3 to v6 (a), the short entered after a close_all filled at the open + 500 draws down only to
+        //   its own path and exit.
+        const longNow = this.position.size > 0;
+        for (const f of this.fillEvents)
+            if (f.bar === this.currentBarIndex && f.pos >= from && f.pos <= to && Number.isFinite(f.price)
+                && (f.key.startsWith("x:") ? f.entryUid === e.uid || (longNow && !this.atOwnIntrabarFill(f, from, carried))
+                    : longNow && f.key.startsWith("e:") && f.uid !== e.uid && !this.atOwnIntrabarFill(f, from, carried))) pts.push(f.price);
+        const hi = Math.max(...pts), lo = Math.min(...pts);
+        const long = this.position.size > 0;
+        const r = this.accountRate();
+        const fav = (long ? hi - e.price : e.price - lo) * r;
+        const adv = (long ? e.price - lo : hi - e.price) * r;
+        if (fav > out.best) { out.best = fav; out.bestRate = r; }
+        if (adv > out.worst) { out.worst = adv; out.worstRate = r; }
+        out.moved = true;
+        return out;
+    }
+
+    /**
+     * Whether another fill `f` of the bar happened at the very point inside the bar where the entry filled (`from`):
+     * the close of the trade a stop or limit entry reverses, or a second entry filled beside it. Like the entry's own
+     * fill, that point is not a tick: a long's run-up and drawdown count only the path after it. TradingView v1 to v6
+     * (_probes/r4e2-2026-12/revdd: always-in stop entries at the high + 0.01 and the low - 0.01, 0.1% commission): a
+     * long that reversed a short and then only rose draws down less than its entry commission; revdd2: two longs
+     * filled by one stop likewise. At the open, where every fill is the open's tick, the other fills still count (see
+     * `excursionAfter`).
+     */
+    private atOwnIntrabarFill(f: { pos: number }, from: number, carried: boolean): boolean {
+        return !carried && from > 0 && from < 3 && f.pos === from;
+    }
+
+    /** Carries every open entry's excursion along the path to position `to` (default: the fill being made). */
+    public advanceExcursion(to: number = this.fillPos()): void {
+        if (this.scriptMeta?.kind !== "strategy") return;
+        for (const e of this.position.entries ?? []) {
+            const x = this.excursionAfter(e, to);
+            if (!x.moved) continue;
+            e.best = x.best; e.bestRate = x.bestRate; e.worst = x.worst; e.worstRate = x.worstRate;
+            e.exBar = this.currentBarIndex; e.exAt = to;
+        }
+    }
+
+    /** A new entry starts measuring where it fills, with the rate of the bar it fills on. */
+    public startExcursion(e: OpenEntry): void {
+        const rate = this.accountRate();
+        e.best = 0; e.worst = -Infinity; e.rate = rate; e.bestRate = rate; e.worstRate = rate;
+        e.exBar = this.currentBarIndex; e.exAt = this.fillPos(); e.fillPoint = e.exAt;
+
+        this.noteFillEvent({ key: `e:${e.uid}`, pos: e.fillPoint, price: e.price, uid: e.uid });
+        // A long trade closed on the tick this entry fills at has this fill as a tick too: TradingView v3 to v6
+        // (_probes/r3s-2026-12/fillx a, slippage 500.00: a long closed by close_all at the open - 500 runs up to the next
+        // long's fill at the open + 500; 1defc07a, v6, one tick). Not a short (same probe: a short closed at the open + 500
+        // does not run up to the next short's fill at the open - 500).
+        for (const f of this.fillEvents) {
+            if (f.bar !== this.currentBarIndex || !f.key.startsWith("x:") || f.pos !== e.fillPoint || f.n === undefined || f.fee === undefined) continue;
+            const t: any = this.trades[f.n - 1];
+            // A trade entered and closed on that same tick has no excursion at all, whatever fills there: TradingView v3 to v6
+            // (_probes/r3s-2026-12/zlen2 b: a long reversed by a short on the tick it fills, 0 / 0; 1c0d53c0, v6, likewise).
+            if (!t || t.direction !== "long" || t.exitBarIndex !== this.currentBarIndex || f.zeroLength) continue;
+            const r = this.accountRate(), feeAcct = f.fee * (f.feeRate ?? 1), base = t.entryPrice * t.qty + f.fee;
+            const up = (e.price - t.entryPrice) * t.qty * r - feeAcct;
+            if (up > t.runup) { t.runup = up; t.runupPercent = base > 0 ? up / r / base * 100 : 0; }
+            const down = (t.entryPrice - e.price) * t.qty * r + feeAcct;
+            if (down > t.drawdown) { t.drawdown = down; t.drawdownPercent = base > 0 ? down / r / base * 100 : 0; }
+        }
+    }
+
+    /**
+     * The run-up and drawdown of the `k` units of entry `e` (carrying `fee` of its entry commission, in the
+     * symbol's currency), in the strategy's currency and as a percentage of the entry value plus that fee.
+     * `toClose` reads an open trade: the rest of the bar to its close counts, without moving anything.
+     * `exit` is a closed trade's exit fill, folded in as the last point of its path.
+     */
+    public tradeExcursion(e: OpenEntry, k: number, fee: number, toClose = false, exit?: { price: number; long: boolean; sampled?: boolean }): { runup: number; drawdown: number; runupPercent: number; drawdownPercent: number } {
+        const x = toClose ? this.excursionAfter(e, 3) : this.excursionAfter(e, 0);
+        // A closed trade's own exit fill (slippage included) is a point of its path: an exit at the entry's own
+        // path point still shows the slipped loss.
+        // A trade closed where it opened, at the same point of the same bar, saw no tick: no run-up, no
+        // drawdown, unless slippage made the exit a loss (TradingView, fx2 s2open probes: an exit filled at the
+        // open the entry filled at shows 0 and 0). A margin call there did value the trade: its drawdown is the
+        // entry's commission (TradingView, d50fd243: 0.00232 called at the fill price, drawdown 0.0464).
+        const atOwnFill = e.bar === this.currentBarIndex && e.fillPoint !== undefined && this.fillPos() === e.fillPoint && !exit?.sampled;
+        if (!toClose && exit && Number.isFinite(exit.price) && !(atOwnFill && (exit.long ? exit.price - e.price : e.price - exit.price) >= 0)) {
+            const r = this.accountRate();
+            const fav = (exit.long ? exit.price - e.price : e.price - exit.price) * r;
+            const adv = -fav;
+            if (fav > x.best) { x.best = fav; x.bestRate = r; }
+            if (adv > x.worst) { x.worst = adv; x.worstRate = r; }
+        }
+        const feeAcct = fee * (e.rate ?? 1);
+        const runup = Math.max(0, x.best * k - feeAcct);
+        // `worst` stays -Infinity until a point after the fill is seen, and may be negative (price moved in favour).
+        const drawdown = x.worst === -Infinity ? 0 : Math.max(0, x.worst * k + feeAcct);
+        const base = e.price * k + fee;
+        return {
+            runup, drawdown,
+            runupPercent: base > 0 ? runup / x.bestRate / base * 100 : 0,
+            drawdownPercent: base > 0 ? drawdown / x.worstRate / base * 100 : 0,
+        };
+    }
+
+    /** Records the position after a fill (or fills at one point) on a `calc_on_order_fills` bar. */
+    public notePathFill(): void {
+        if (!this.pathFills) return;
+        this.pathFills.push({ pos: this.pathPosition(), size: this.position.size, avg: this.position.avgPrice, cash: this.cash, n: this.trades.length, newComm: this.newEntryCommission() });
+    }
+
+    /**
+     * The [realized cash, worst equity] stretches of a `calc_on_order_fills` bar whose fills changed the
+     * position: each position held on its own stretch of the path (see EquityPoint.phases), the closing
+     * fills' cash and the entry commission paid at a fill seen as a flat moment before it (as drawdownPhases).
+     */
+    private pathPhases(): [number, number][] | undefined {
+        const ev = this.pathFills;
+        if (!ev || ev.length < 2) return undefined;
+        const rate = this.accountRate();
+        const phases: [number, number][] = [];
+        for (let i = 0; i < ev.length; i++) {
+            const e = ev[i], prev = ev[i - 1];
+            if (prev) {
+                for (const m of this.fillCash) if (m.bar === this.currentBarIndex && m.n > prev.n && m.n < e.n) phases.push([m.cash, Infinity]);
+                const paid = e.newComm - prev.newComm;
+                if (e.n > prev.n && paid > 0) phases.push([e.cash + paid, e.cash + paid]);
+            }
+            const to = ev[i + 1]?.pos ?? 3;
+            const worst = e.size === 0 ? e.cash : e.cash + Math.min(...this.pathPoints(e.pos, to).map((p) => (p - e.avg) * e.size * rate));
+            phases.push([e.cash, worst]);
+        }
+        return phases;
+    }
+
+    /**
      * The cash right after each closing fill of the bar in progress, by the trade count it left.
      * A bar with several closing fills before its close (a reversal and then a margin call) passes
      * through realized equity the bar-start and after-fills states do not show: TradingView's
      * drawdown peak is the cash right after the reversal (n138: 145651.49, where the margin call
      * that followed on the same bar left 145645.57). drawdownPhases offers each one as a peak.
      */
-    private fillCash: { bar: number; n: number; cash: number; fill: string }[] = [];
-    public markFillCash(fill: string) {
+    /**
+     * Every fill of the bar in progress, in the order the broker made them: an entry (by its uid) or a
+     * closing trade (by the trade count it left), where on the bar's path it filled, at what price, and the
+     * cash right after it. drawdownPhases rebuilds the positions held between them from these.
+     */
+    private fillEvents: { bar: number; key: string; pos: number; price: number; cash: number; uid?: string; n?: number; fill?: string; entryUid?: string; fee?: number; feeRate?: number; zeroLength?: boolean }[] = [];
+    private noteFillEvent(e: { key: string; pos: number; price: number; uid?: string; n?: number; fill?: string; entryUid?: string; fee?: number; feeRate?: number; zeroLength?: boolean }): void {
+        if (this.scriptMeta?.kind !== "strategy") return;
+        const bar = this.currentBarIndex;
+        let ev = this.fillEvents.filter((x) => x.bar === bar);
+        // A re-ticked bar fills again: what an earlier tick recorded from this fill on is stale.
+        const k = ev.findIndex((x) => x.key === e.key);
+        if (k >= 0) ev = ev.slice(0, k);
+        ev.push({ bar, ...e, cash: this.cash });
+        this.fillEvents = ev;
+    }
+    private fillCash: { bar: number; n: number; cash: number; fill: string; pos: number }[] = [];
+    public markFillCash(fill: string, entry?: { bar: number; uid?: string; fillPoint?: number; commission?: number; time?: number }) {
         const n = this.trades.length, bar = this.currentBarIndex;
+        const t = this.trades[n - 1];
+        if (t) this.noteFillEvent({ key: `x:${n}`, pos: this.fillPos(), price: t.exitPrice, n, fill, entryUid: entry?.uid,
+            fee: entry?.commission, feeRate: entry?.time !== undefined ? this.accountRateAt(entry.time) : undefined,
+            zeroLength: entry !== undefined && entry.bar === bar && entry.fillPoint === this.fillPos() });
         // A re-ticked bar records its fills again: drop what an earlier tick (or bar) left.
         this.fillCash = this.fillCash.filter((m) => m.bar === bar && m.n < n);
         // One order closing several entries is one fill: only the cash after all of them counts.
         if (this.fillCash.at(-1)?.fill === fill) this.fillCash.pop();
-        this.fillCash.push({ bar, n, cash: this.cash, fill });
+        this.fillCash.push({ bar, n, cash: this.cash, fill, pos: this.fillPos() });
     }
 
     /**
@@ -3766,29 +4611,62 @@ export class Context {
         if (!intrabar && !atClose) return undefined;
         const rate = this.accountRate();
         const eq = (st: St, p: number) => st.cash + (st.size === 0 ? 0 : (p - st.avg) * st.size * rate);
-        const worstOn = (st: St, pts: number[]) => Math.min(...pts.map((p) => eq(st, p)));
+        const worstOn = (st: St, pts: number[]) => Math.min(...pts.filter((p) => Number.isFinite(p)).map((p) => eq(st, p)));
         const { open, high, low, close } = this;
-        const path = Math.abs(high - open) <= Math.abs(open - low) ? [open, high, low, close] : [open, low, high, close];
+        const path = pathOf(open, high, low, close);
         const phases: [number, number][] = [];
-        if (intrabar) {
+        const lots = intrabar && !atClose ? this.lotPhases(S, B) : undefined;
+        if (lots) phases.push(...lots);
+        else if (intrabar) {
             // The price of the fill that changed the position: the newest entry when one opened on this bar,
             // else the newest trade's exit.
             const ent = this.position.entries;
             const newest = ent?.length ? ent[ent.length - 1] : undefined;
             const price = B.size !== 0 && newest && newest.bar === this.currentBarIndex ? newest.price
                 : B.n > S.n ? this.trades[B.n - 1]?.exitPrice : NaN;
-            let k = -1;
-            if (Number.isFinite(price)) for (let i = 1; i < path.length && k < 0; i++)
-                if (Math.min(path[i - 1], path[i]) <= price && price <= Math.max(path[i - 1], path[i])) k = i - 1;
-            if (k < 0) phases.push([B.cash, worstOn(B, path)]);
+            const segOf = (p: number) => {
+                if (Number.isFinite(p)) for (let i = 1; i < path.length; i++)
+                    if (Math.min(path[i - 1], path[i]) <= p && p <= Math.max(path[i - 1], path[i])) return i - 1;
+                return -1;
+            };
+            // Where on the path the fills happened, as the broker filled them (Context.fillPos): a price
+            // search misplaces a fill that slippage moved off the bar's path (a short entered at the open
+            // with a tick of slippage, 0.01 below it, was placed after the high and never drew down to it).
+            const cur = this.currentBarIndex;
+            const closes = this.fillCash.filter((m) => m.bar === cur && m.n > S.n && m.n <= B.n && Number.isFinite(m.pos));
+            const newOpen = B.size !== 0 && newest && newest.bar === cur && Number.isFinite(newest.fillPoint ?? NaN) ? newest.fillPoint as number : undefined;
+            const firstOpen = ent?.find((e) => e.bar === cur && Number.isFinite(e.fillPoint ?? NaN))?.fillPoint;
+            const posFirst = S.size === 0 ? 0 : closes.length ? closes[0].pos : firstOpen;
+            const posLast = newOpen ?? (closes.length ? closes[closes.length - 1].pos : undefined);
+            // The bar-start position is held only until the FIRST fill of the bar: the close of its first
+            // trade, when it closed on this bar. A reversal at the open whose new trade then hit its
+            // take-profit at the high drew the old short down to the open, not to that high (TradingView,
+            // fx2 s1rev2 v1 to v6: strategy.max_drawdown on every bar).
+            const first = S.size !== 0 && B.n > S.n ? this.trades[S.n]?.exitPrice : price;
+            const k = segOf(price), k0 = segOf(first ?? NaN);
+            const known = posFirst !== undefined && posLast !== undefined;
+            if (!known && k < 0) phases.push([B.cash, worstOn(B, path)]);
             else {
-                phases.push([S.cash, worstOn(S, [...path.slice(0, k + 1), price])]);
-                // Each closing fill before the last one: realized equity the bar passed through (a peak only).
-                for (const m of this.fillCash) if (m.bar === this.currentBarIndex && m.n > S.n && m.n < B.n) phases.push([m.cash, Infinity]);
+                phases.push(known ? [S.cash, worstOn(S, [...this.pathPoints(0, posFirst as number), ...(Number.isFinite(first) ? [first as number] : [])])]
+                    : k0 < 0 ? [S.cash, worstOn(S, [...path.slice(0, k + 1), price])]
+                    : [S.cash, worstOn(S, [...path.slice(0, k0 + 1), first as number])]);
+                // Between the first fill and the last: each trade both opened and closed on this bar, held
+                // from its realized cash down to its own drawdown (entry commission included, as its
+                // record keeps it), and each closing fill before the last one: realized equity the bar
+                // passed through (a peak only).
+                const cashAt = (n: number) => n === S.n ? S.cash
+                    : this.fillCash.find((m) => m.bar === this.currentBarIndex && m.n === n)?.cash;
+                for (let j = S.n; j < B.n; j++) {
+                    const t = this.trades[j];
+                    const c0 = t && t.entryBarIndex === this.currentBarIndex ? cashAt(j) : undefined;
+                    if (c0 !== undefined && Number.isFinite(t.drawdown ?? NaN)) phases.push([c0, c0 - (t.drawdown as number)]);
+                    const m = this.fillCash.find((f) => f.bar === this.currentBarIndex && f.n === j + 1);
+                    if (m && j + 1 < B.n) phases.push([m.cash, Infinity]);
+                }
                 // Flat for a moment at the fill: what the closed trades realized, before the new entry's
                 // commission is paid (TradingView's peak at a reversal, n55).
                 if (B.n > S.n && B.newComm > 0) phases.push([B.cash + B.newComm, B.cash + B.newComm]);
-                phases.push([B.cash, worstOn(B, [price, ...path.slice(k + 1)])]);
+                phases.push([B.cash, worstOn(B, known ? [price, ...this.pathPoints(posLast as number, 3)] : [price, ...path.slice(k + 1)])]);
             }
         } else phases.push([B.cash, worstOn(B, path)]);
         if (atClose) {
@@ -3799,10 +4677,85 @@ export class Context {
         return phases;
     }
 
-    /** Entry commission paid on this bar by the entries still open that filled on it. */
+    /**
+     * The [realized cash, worst equity] stretches of a bar whose fills changed the position, rebuilt from its
+     * fills (fillEvents): between two fills, every lot held then (an entry carried into the bar or opened on
+     * it, until the fill that closed it) is marked along that stretch of the path, on top of the cash the
+     * last fill left. TradingView: a long that filled on its limit and took half off at the first target on
+     * the same bar drew all four contracts down to the low that came between (378.28; the closed half's own
+     * drawdown alone gave 189.14). Undefined when a fill is missing from the record (the price-based
+     * reading in drawdownPhases takes over).
+     */
+    private lotPhases(S: { size: number; avg: number; cash: number; n: number }, B: { size: number; cash: number; n: number }): [number, number][] | undefined {
+        const cur = this.currentBarIndex;
+        const raw = this.fillEvents.filter((e) => e.bar === cur);
+        if (!raw.length) return undefined;
+        // One order closing several entries is one fill: the cash after all of them, not the cash between
+        // them (a profitable entry booked before a losing one is not a peak the account passed through).
+        const ev: { key: string[]; pos: number; price: number; cash: number }[] = [];
+        let lastFill: string | undefined;
+        for (const e of raw) {
+            if (e.fill !== undefined && e.fill === lastFill) { const g = ev[ev.length - 1]; g.key.push(e.key); g.cash = e.cash; continue; }
+            ev.push({ key: [e.key], pos: e.pos, price: e.price, cash: e.cash });
+            lastFill = e.fill;
+        }
+        type Lot = { from: number; to: number; price: number; qty: number; dir: number };
+        const lots: Lot[] = [];
+        const idx = (key: string) => ev.findIndex((e) => e.key.includes(key));
+        let carried = 0;
+        // Lots closed on this bar.
+        for (let j = S.n; j < B.n; j++) {
+            const t = this.trades[j], to = idx(`x:${j + 1}`);
+            if (!t || to < 0) return undefined;
+            const x = raw.find((e) => e.key === `x:${j + 1}`);
+            const from = t.entryBarIndex === cur ? (x?.entryUid ? idx(`e:${x.entryUid}`) : -2) : -1;
+            if (from === -2 || from >= to) return undefined;
+            if (from === -1) carried += t.qty * (t.direction === "long" ? 1 : -1);
+            lots.push({ from, to, price: t.entryPrice, qty: t.qty, dir: t.direction === "long" ? 1 : -1 });
+        }
+        // Lots still open.
+        const dirB = Math.sign(B.size);
+        for (const e of this.position.entries ?? []) {
+            if (!(e.qty > 0)) continue;
+            const from = e.bar === cur ? idx(`e:${e.uid}`) : -1;
+            if (e.bar === cur && from < 0) return undefined;
+            if (from === -1) carried += e.qty * dirB;
+            lots.push({ from, to: Infinity, price: e.price, qty: e.qty, dir: dirB });
+        }
+        // The lots carried into the bar must be the position it started with.
+        if (Math.abs(carried - S.size) > 1e-9 * Math.max(1, Math.abs(S.size))) return undefined;
+        const rate = this.accountRate();
+        const out: [number, number][] = [];
+        for (let i = -1; i < ev.length; i++) {
+            const cash = i < 0 ? S.cash : ev[i].cash;
+            const a = i < 0 ? 0 : ev[i].pos, b = i + 1 < ev.length ? ev[i + 1].pos : 3;
+            const held = lots.filter((l) => l.from <= i && i < l.to);
+            const pts = [...this.pathPoints(a, Math.max(a, b)), ...(i >= 0 ? [ev[i].price] : []), ...(i + 1 < ev.length ? [ev[i + 1].price] : [])]
+                .filter((p) => Number.isFinite(p));
+            const pl = (p: number) => held.reduce((acc, l) => acc + l.dir * (p - l.price) * l.qty, 0) * rate;
+            out.push([cash, held.length ? cash + Math.min(...pts.map(pl)) : cash]);
+        }
+        return out;
+    }
+
+    /** Entry commission paid on this bar by the entries still open that filled on it, in the strategy's currency. */
     private newEntryCommission(): number {
         let c = 0;
-        for (const e of this.position.entries ?? []) if (e.bar === this.currentBarIndex) c += e.commission;
+        for (const e of this.position.entries ?? []) if (e.bar === this.currentBarIndex) c += e.commission * this.accountRateAt(e.time);
+        return c;
+    }
+
+    /**
+     * The entry commission the open position has paid, in the strategy's currency: the entries keep their fees in the
+     * symbol's currency and each converts at its own entry bar's rate (TradingView, a BTC account on BINANCE:BTCUSDT,
+     * vprobe-tradesfix-2026-12/b3 btcstats: `strategy.netprofit` is -fee * rate the bar after the entry, not -fee).
+     */
+    openEntryCommission(): number {
+        if (this.position.size === 0) return 0;
+        const to = this.scriptMeta?.currency;
+        if (!this.position.entries?.length || !to || to === this.currency) return this.position.entryCommission ?? 0;
+        let c = 0;
+        for (const e of this.position.entries) c += e.commission * this.accountRateAt(e.time);
         return c;
     }
 
@@ -3817,24 +4770,15 @@ export class Context {
         // The bar's most adverse price since the position's entry (see adverseSinceEntry), and, when fills
         // changed the position during the bar, the stretches of its path (drawdownPhases), which take over.
         const worstOpenPL = this.openProfitAt(this.adverseSinceEntry(size));
-        const phases = beforeCloseFills ? this.drawdownPhases(beforeCloseFills) : undefined;
+        const phases = this.pathFills ? this.pathPhases() : beforeCloseFills ? this.drawdownPhases(beforeCloseFills) : undefined;
         this.equityCurve.push({ time: this.time, equity: this.cash + openPL, openPL, worstOpenPL, ...(phases ? { phases } : {}) });
 
-        if (size === 0) {
-            this.positionRunup = 0;
-            this.positionDrawdown = 0;
-            return;
-        }
+        if (size === 0) return;
 
-        const qty = Math.abs(size);
-        if (qty > this.maxContractsHeld) this.maxContractsHeld = qty;
+        this.noteContractsHeld(size);
 
-        // Excursion is measured in price against the position's average, then
-        // scaled by size - so a pyramided add moves it the way it moves P&L.
-        const best = size > 0 ? this.high - this.position.avgPrice : this.position.avgPrice - this.low;
-        const worst = size > 0 ? this.position.avgPrice - this.low : this.high - this.position.avgPrice;
-        this.positionRunup = Math.max(this.positionRunup, best * qty);
-        this.positionDrawdown = Math.max(this.positionDrawdown, worst * qty);
+        // Every open trade's excursion over the rest of the bar, to its close.
+        this.advanceExcursion(3);
     }
 
     // --- Live-tick model (P3) ---
@@ -3905,11 +4849,19 @@ export class Context {
         this.is_confirmed = false;
     }
 
-    /** A rollback point for a sub-context (see `request.security_lower_tf`): opaque to the caller. */
-    public checkpoint(): unknown { return this.captureSnapshot(); }
+    /**
+     * A rollback point for a sub-context (see `request.security_lower_tf`): opaque to the caller. Unlike a
+     * tick's baseline it spans finalized bars, so the bar counter goes with it: left behind, the first bar
+     * after a rollback was written one slot per rolled-back bar too far on, and `close[1]` there read na.
+     */
+    public checkpoint(): unknown { return { snap: this.captureSnapshot(), bar: this.currentBarIndex }; }
 
     /** Rolls this context back to a `checkpoint()`. */
-    public rollbackTo(cp: unknown): void { this.restoreSnapshot(cp as RuntimeSnapshot); }
+    public rollbackTo(cp: unknown): void {
+        const c = cp as { snap: RuntimeSnapshot; bar: number };
+        this.restoreSnapshot(c.snap);
+        this.currentBarIndex = c.bar;
+    }
 
     private captureSnapshot(): RuntimeSnapshot {
         const varMeta = new Map<string, SeriesSnapshot>();
@@ -3930,9 +4882,9 @@ export class Context {
             // The curve is append-only, so a length is a complete rollback
             // point for it and clones nothing.
             equityLen: this.equityCurve.length,
-            positionRunup: this.positionRunup,
-            positionDrawdown: this.positionDrawdown,
             maxContractsHeld: this.maxContractsHeld,
+            maxContractsHeldLong: this.maxContractsHeldLong,
+            maxContractsHeldShort: this.maxContractsHeldShort,
             commissionPaid: this.commissionPaid,
             filledOrderCount: this.filledOrderCount,
             netProfitSum: this.netProfitSum,
@@ -3947,7 +4899,60 @@ export class Context {
             drawings: new Map([...this.drawings].map(([k, d]) => [k, cloneDrawing(d)])),
             drawingOrder: new Map([...this.drawingOrder].map(([k, v]) => [k, [...v]])),
             drawingCounter: this.drawingCounter,
+            varInitialised: new Set(this.varInitialised),
+            held: this.captureHeld(),
         };
+    }
+
+    /**
+     * What every array, map, matrix and object reachable from a `var` holds, by identity. A re-run bar rolls a
+     * `var`'s VALUE back, and when that value is a collection the collection is the same object the rolled-back
+     * execution changed: `var a = array.new<float>()` / `if barstate.islast` / `a.push(close)` grew by one on every
+     * live tick. TradingView keeps it at one (probes _probes/r3a-2026-12/batch14 e6-u-livepush, v4-v6). Restoring
+     * the contents into the same objects keeps every other reference to them (a field, another array) pointing at
+     * the restored state. A `varip` keeps its own.
+     */
+    private captureHeld(): HeldContents[] {
+        const out: HeldContents[] = [];
+        const seen = new Set<object>();
+        const visit = (v: any): void => {
+            if (v === null || typeof v !== "object" || seen.has(v)) return;
+            if (v instanceof Series) { visit(v.valueOf()); return; }
+            seen.add(v);
+            if (Array.isArray(v)) {
+                out.push({ obj: v, kind: "array", data: v.slice() });
+                for (let i = 0; i < v.length; i++) visit(v[i]);
+            } else if (v instanceof Map) {
+                out.push({ obj: v, kind: "map", data: [...v] });
+                for (const [k, e] of v) { visit(k); visit(e); }
+            } else {
+                const proto = Object.getPrototypeOf(v);
+                if (proto !== Object.prototype && proto !== null) return;
+                out.push({ obj: v, kind: "object", data: { ...v } });
+                for (const k of Object.keys(v)) visit(v[k]);
+            }
+        };
+        for (const name of this.varSeries) {
+            if (this.varipSeries.has(name)) continue;
+            visit(this.vars.get(name)?.valueOf());
+        }
+        return out;
+    }
+
+    private restoreHeld(held: HeldContents[]): void {
+        if (held.length > 0) arrayMutations.count++;
+        for (const h of held) {
+            if (h.kind === "array") {
+                h.obj.length = h.data.length;
+                for (let i = 0; i < h.data.length; i++) h.obj[i] = h.data[i];
+            } else if (h.kind === "map") {
+                h.obj.clear();
+                for (const [k, e] of h.data) h.obj.set(k, e);
+            } else {
+                for (const k of Object.keys(h.obj)) if (!(k in h.data)) delete h.obj[k];
+                Object.assign(h.obj, h.data);
+            }
+        }
     }
 
     // `scriptOnly` puts back what the SCRIPT owns (series, `var` state, plots)
@@ -3987,15 +4992,22 @@ export class Context {
         this.drawings = new Map([...s.drawings].map(([k, d]) => [k, cloneDrawing(d)]));
         this.drawingOrder = new Map([...s.drawingOrder].map(([k, v]) => [k, [...v]]));
         this.drawingCounter = s.drawingCounter;
+        // A `var` first reached on the rolled-back execution is initialised again by the next one: its value went
+        // back to before the bar, so its "already ran" mark must too, or it reads na (a library's `var gradientBoxes =
+        // array.new<box>(20)` inside `if barstate.islast` threw "'.first()' cannot be called" on the second live
+        // tick; TradingView runs it, probes _probes/r3a-2026-12/batch13 e6-t-livevar). A `varip` keeps its own.
+        const kept = [...this.varInitialised].filter(k => this.varipKeys.has(k));
+        this.varInitialised = new Set([...s.varInitialised, ...kept]);
+        this.restoreHeld(s.held);
         if (scriptOnly) return;
         this.position = structuredClone(s.position);
         this.cash = s.cash;
         this.trades = structuredClone(s.trades);
         this.equityCurve.length = s.equityLen;
         if (this.drawdownWalk.len > s.equityLen) this.resetDrawdownWalk();
-        this.positionRunup = s.positionRunup;
-        this.positionDrawdown = s.positionDrawdown;
         this.maxContractsHeld = s.maxContractsHeld;
+        this.maxContractsHeldLong = s.maxContractsHeldLong;
+        this.maxContractsHeldShort = s.maxContractsHeldShort;
         this.commissionPaid = s.commissionPaid;
         this.filledOrderCount = s.filledOrderCount;
         this.netProfitSum = s.netProfitSum;
@@ -4012,6 +5024,38 @@ export class Context {
         // "D" and "1D" are one timeframe, so data supplied for one answers a
         // request for the other, and a missing one is reported once.
         return `${symbol}@${canonicalTimeframe(resolution)}`;
+    }
+
+    /**
+     * The key a request's data is stored under. A chart symbol with modifiers on a 24x7
+     * chart (`={"session":"extended","symbol":"BINANCE:BTCUSDT"}`) is served from the plain chart key when
+     * nothing was supplied for the modified one; the key itself is not rewritten, so each
+     * request keeps its own series state.
+     */
+    private dataKey(symbol: string, resolution: string): string {
+        const key = this.secKey(symbol, resolution);
+        const root = this.main ?? this;
+        if (root.securityData.has(key)) return key;
+        const plain = root.plainChartSymbol(symbol);
+        if (plain !== undefined) {
+            const plainKey = root.secKey(plain, resolution);
+            if (root.securityData.has(plainKey)) return plainKey;
+        }
+        // A qualified symbol default (`input.symbol("SPY")` read as `BATS:SPY`) with the host's data
+        // under the name the script wrote.
+        const written = root.symbolAliases.get(symbol);
+        if (written !== undefined) {
+            const writtenKey = root.secKey(written, resolution);
+            if (root.securityData.has(writtenKey)) return writtenKey;
+        }
+        return key;
+    }
+
+    /** `symbol` without its modifiers when that is the chart's own symbol on a 24x7 chart; else undefined. */
+    private plainChartSymbol(symbol: string): string | undefined {
+        const parts = parseTickerId(symbol);
+        if (Object.keys(parts.mods).length === 0 || (this.main ?? this).sessionSpec !== "24x7" || !this.isChartSymbol(symbol)) return undefined;
+        return parts.prefix + parts.symbol;
     }
 
     /** Supplies HTF candles for a (symbol, resolution); called by the session layer. */
@@ -4107,6 +5151,11 @@ export class Context {
         // `ticker.heikinashi(syminfo.tickerid)` names the chart's instrument
         // too; only its candles differ, and `getSecurityData` transforms them.
         if (symbol.startsWith(HEIKINASHI)) symbol = symbol.slice(HEIKINASHI.length);
+        // `ticker.modify(syminfo.tickerid, session.extended)` and the adjustment modifiers
+        // change nothing on a 24x7 symbol (no extended hours, no dividends or splits):
+        // `={"session":"extended","symbol":"BINANCE:BTCUSDT"}` is still the chart's own bars (TradingView
+        // draws normally from them). On any other chart the modifiers are real data.
+        if ((this.main ?? this).sessionSpec === "24x7") symbol = parseTickerId(symbol).symbol;
         if (symbol === "") return true;
         // `this.symbol` holds the TICKER ID — "NASDAQ:AAPL" if the host gave a
         // prefix — and `syminfo.ticker` is that with the exchange stripped, so
@@ -4154,6 +5203,10 @@ export class Context {
         const want = specSeconds(resolution);
         const have = specSeconds(String(this.resolution));
         if (!Number.isFinite(want) || !Number.isFinite(have) || want < have) return undefined;
+        // An intraday span that is not a whole number of chart bars (90 or 150 minutes on a 1h chart of
+        // a 24x7 symbol) opens its buckets inside a chart bar (TradingView: 07:30, 10:00), so no fold of
+        // the chart bars can match: leave it to the host, which is asked for the data.
+        if (want < 86400 && want % have !== 0 && this.runsAroundTheClock()) return undefined;
 
         // lookahead_on on a historical bar: TradingView gives the chart bar the
         // WHOLE higher-timeframe bar it belongs to, chart bars still to come
@@ -4189,6 +5242,12 @@ export class Context {
         return derived.candles;
     }
 
+    /** A 24x7 symbol (declared so, or a crypto pair): no session gaps, buckets stay on the clock. */
+    public runsAroundTheClock(): boolean {
+        const root = this.main ?? this;
+        return root.sessionSpec === "24x7" || root.symbolType === "crypto";
+    }
+
     /**
      * Is this request just the chart's own series, under another name?
      *
@@ -4204,7 +5263,8 @@ export class Context {
      * inside.
      */
     public isOwnChartSeries(symbol: string, resolution: string): boolean {
-        if ((this.main ?? this).securityData.has(this.secKey(symbol, resolution))) return false;
+        if (parseChartType(symbol)) return false;
+        if ((this.main ?? this).securityData.has(this.dataKey(symbol, resolution))) return false;
         if (!this.isChartSymbol(symbol)) return false;
         const want = specSeconds(resolution);
         const have = specSeconds(String(this.resolution));
@@ -4246,7 +5306,7 @@ export class Context {
         // of the chart's first bar, 2971.15, and the flip count equals one started
         // there on all 300 captured bars, although ETH has years of hourly bars before.
         // A higher timeframe does not (see below: 6,983 hourly bars ahead of a 5m chart).
-        const own = root.securityData.get(root.secKey(symbol, resolution));
+        const own = root.securityData.get(root.dataKey(symbol, resolution));
         const chartFirst = root.chartBars[0]?.time;
         const want = specSeconds(resolution), have = specSeconds(String(root.resolution));
         const sameTf = !lower && Number.isFinite(want) && want === have;
@@ -4275,15 +5335,141 @@ export class Context {
             // A request found AFTER another already read the data set with a different depth: the
             // run starts again with every request known (Session.runHistory).
             if (before !== undefined && before !== depth) root.seriesLimitsChanged = true;
+            // A request of the chart's own symbol at the chart's timeframe shares the chart's data set: its depth
+            // is the chart's too (Session.runHistory runs the script on that many bars).
+            if (!lower && Number.isFinite(want) && want === have && root.isChartSymbol(symbol)) root.chartRequestDepth = depth;
             if (Number.isFinite(depth)) {
                 const lastTime = root.lastBarTime;
-                const bound = lower ? periodEnd(lastTime, String(root.resolution)) : lastTime;
+                const bound = lower ? periodEnd(lastTime, String(root.resolution), root.runsAroundTheClock()) : lastTime;
                 let last = data.length - 1;
                 if (Number.isFinite(bound)) while (last >= 0 && (lower ? data[last].time >= bound : data[last].time > bound)) last--;
                 first = Math.max(first, last - depth + 1);
             }
         }
+        // A lower timeframe requested AFTER a request of the chart's own bars (the chart's symbol at the
+        // chart's timeframe, `indicator(timeframe = "")` included), or by an indicator declaring
+        // `calc_bars_count`, keeps far less: its data starts on the Monday (00:00 UTC) of the week holding
+        // the moment 10,080 of its bars before the newest one.
+        // TradingView probes r2s-2026-12 k9..k19 (BINANCE:BTCUSDT 1h, loaded 2026-12-25 21:20..23:10 UTC):
+        // "1" starts 2026-12-14 00:00, "3" 11-30, "5" 11-16, in v1..v6, through request.security and
+        // request.security_lower_tf alike, nested in the chart-timeframe request or after it in the
+        // source, and with `indicator(calc_bars_count = 5000)` (v5, v6); without these, with the
+        // chart-timeframe request after the lower-timeframe one, on another symbol, or a "D" request, the
+        // 100,000-intrabar window holds ("1" from 2026-10-17). It belongs to the data set: one request of
+        // it after the chart-timeframe request shortens an earlier one too (k19a; k15b: another lower
+        // timeframe met before keeps its window).
+        if (lower && data && data.length > 0) {
+            const dataSet = root.secKey(symbol, resolution);
+            let sites = root.ltfSites.get(dataSet);
+            if (!sites) root.ltfSites.set(dataSet, sites = new Set<string>());
+            const site = `${fname}|${this.currentCallKey()}`;
+            if (!sites.has(site)) {
+                sites.add(site);
+                const cbc = root.scriptMeta?.kind !== "strategy" && !!root.scriptMeta?.calc_bars_count;
+                if ((root.chartTfBefore(site) || cbc) && !root.ltfShort.has(dataSet)) {
+                    // Another request of the data set already started from the longer window: run again.
+                    if (sites.size > 1) root.seriesLimitsChanged = true;
+                    root.ltfShort.add(dataSet);
+                }
+            }
+            const ms = specSeconds(resolution) * 1000;
+            if (root.ltfShort.has(dataSet) && ms > 0) {
+                const bound = periodEnd(root.lastBarTime, String(root.resolution), root.runsAroundTheClock());
+                let last = data.length - 1;
+                if (Number.isFinite(bound)) while (last >= 0 && data[last].time >= bound) last--;
+                // 10,080 BARS back, not 10,080 bars' worth of time: on a session symbol they reach weeks further.
+                // TradingView probe r2review-2026-12 f4aapl (NASDAQ:AAPL 1h, newest bar 2026-12-24, v5): "1" starts
+                // 2026-11-16 (the week of the 10,080th regular-session minute back), "5" 2026-06-22 (v6 the same;
+                // NSE:RELIANCE f4nse, "1" 11-16, "5" 06-08); a week of minutes would have started "1" on 12-14.
+                // The week is the TRADING week: TradingView probe r2rev-2026-12/wk (FX:EURUSD 1h, session 1700-1700
+                // New York, v5 and v6): "1" starts 2026-12-13 22:07 UTC and "5" 2026-11-08 22:20, the Sunday evening
+                // opens of their weeks, not the Mondays at 00:00 UTC.
+                if (last >= Context.LTF_WEEKLY_BARS) {
+                    const from = tradingWeekStart(data[last - Context.LTF_WEEKLY_BARS].time, root.sessionSpec, root.timezone, root.runsAroundTheClock());
+                    let k = first;
+                    while (k < data.length && data[k].time < from) k++;
+                    first = k;
+                }
+            }
+        }
         return first;
+    }
+
+    /** Bars a lower timeframe reaches back after a chart-timeframe request, before the week floor (`securityFirstBar`). */
+    public static LTF_WEEKLY_BARS = 10_080;
+
+    /** A request of the chart's own symbol at the chart's timeframe has been made this run (`noteChartTfRequest`). */
+    public chartTfRequested = false;
+    /** Where in the source the earliest chart-timeframe request met so far is (`sourcePosition`). */
+    public chartTfPos: number[] | null = null;
+    /** Per lower-timeframe data set, the request sites met so far (`securityFirstBar`). */
+    public ltfSites = new Map<string, Set<string>>();
+    /** Lower-timeframe data sets that keep about a week (`securityFirstBar`); a pass that found one late is seeded with it. */
+    public ltfShort = new Set<string>();
+
+    /**
+     * A call path's place in the source: the line and column of each call on it, outermost first. A
+     * request nested in another's expression comes after it (the outer path is its prefix).
+     */
+    public static sourcePosition(path: string): number[] {
+        const out: number[] = [];
+        for (const m of path.matchAll(/@L(\d+):C(\d+)/g)) out.push(Number(m[1]), Number(m[2]));
+        return out;
+    }
+
+    private static sourceBefore(a: number[], b: number[]): boolean {
+        for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] < b[i];
+        return a.length < b.length;
+    }
+
+    /** A chart-timeframe request is written before this lower-timeframe request site (`securityFirstBar`). */
+    public chartTfBefore(site: string): boolean {
+        return this.chartTfPos !== null && Context.sourceBefore(this.chartTfPos, Context.sourcePosition(site));
+    }
+
+    /**
+     * Records a request of the chart's own bars, which shortens lower timeframes requested after it in the
+     * source (`securityFirstBar`). The ORDER IN THE SOURCE decides, not the bar a request first runs on:
+     * TradingView probes r2review-2026-12 f4c (BINANCE:BTCUSDT 1h, v5 and v6), a chart-timeframe request
+     * under `if bar_index > 1500` written before `request.security(syminfo.tickerid, "1", close)` still
+     * starts the "1" data on 2026-12-14 (the week rule), and written after it the "1" data keeps the
+     * 100,000-intrabar window (2026-10-17). One met late shortens the data sets already read, and the
+     * pass runs again. `pos` is the declaration's own (`indicator(timeframe = "")`): before everything.
+     */
+    /**
+     * The script-scope request sites whose symbol and timeframe are known before the first bar, declared by the
+     * transpiler as [line, column, symbol, timeframe] (null: the chart's own): each counts as met on the first bar,
+     * whether or not it ever runs (see ToJsVisitor.noteStaticRequestSite, `noteChartTfRequest`).
+     */
+    public declareRequestSites(sites: Array<[number, number, string | null, string | null]>): void {
+        if (this.main || this.requestSitesDeclared) return;
+        this.requestSitesDeclared = true;
+        for (const [line, col, sym, tf] of sites) {
+            const symbol = sym === null || sym === "" ? String(this.symbol) : toInternalTickerId(sym);
+            const resolution = tf === null || tf === "" ? String(this.resolution) : tf;
+            this.noteChartTfRequest(symbol, resolution, [line, col]);
+        }
+    }
+    private requestSitesDeclared = false;
+
+    public noteChartTfRequest(symbol: string, resolution: string, pos?: number[]): void {
+        const root: Context = this.main ?? this;
+        if (symbol.startsWith(HEIKINASHI) || parseChartType(symbol) || !root.isChartSymbol(symbol)) return;
+        const want = specSeconds(resolution), have = specSeconds(String(root.resolution));
+        if (!(Number.isFinite(want) && want === have)) return;
+        root.chartTfRequested = true;
+        const at = pos ?? Context.sourcePosition(this.currentCallKey());
+        if (root.chartTfPos !== null && !Context.sourceBefore(at, root.chartTfPos)) return;
+        root.chartTfPos = at;
+        for (const [dataSet, sites] of root.ltfSites) {
+            if (root.ltfShort.has(dataSet)) continue;
+            for (const site of sites) {
+                if (!Context.sourceBefore(at, Context.sourcePosition(site))) continue;
+                root.ltfShort.add(dataSet);
+                root.seriesLimitsChanged = true;
+                break;
+            }
+        }
     }
 
     /** The most intrabars a lower-timeframe data set keeps (`securityFirstBar`). */
@@ -4293,11 +5479,31 @@ export class Context {
     public seriesLimits = new Map<string, Map<string, number>>();
     /** A request changed the depth of a data set another had already read; see `securityFirstBar`. */
     public seriesLimitsChanged = false;
+    /** The `calc_bars_count` depth of the requests of the chart's own symbol and timeframe (Infinity: one has none). */
+    public chartRequestDepth: number | undefined = undefined;
 
     public getSecurityData(symbol: string, resolution: string, lookaheadOn = false): SecurityCandle[] | undefined {
         // A request made from a requested context (a nested request, or one met while the
         // script runs there) reads the chart's data sets: the sub-context holds none.
         if (this.main) return this.main.getSecurityData(symbol, resolution, lookaheadOn);
+        // Renko and Line Break: the base symbol's candles at this timeframe, transformed (chartTypes.ts).
+        const chartType = parseChartType(symbol);
+        if (chartType) return this.chartTypeData(symbol, chartType, resolution);
+        // Heikin-Ashi: the bars a host supplied under the `heikinashi:` ticker itself, else the base symbol's (supplied,
+        // the chart's own, or derived), transformed here. The host is asked for the base symbol (`requestSecurity`),
+        // as for Renko and Line Break; bars supplied under the marked ticker are plain bars and transformed too, as on
+        // main (PR #46 review: a host answering the marked name with plain candles got plain values).
+        if (symbol.startsWith(HEIKINASHI)) {
+            const base = this.securityData.get(this.dataKey(symbol, resolution))
+                ?? this.getSecurityData(symbol.slice(HEIKINASHI.length), resolution, lookaheadOn);
+            if (!base) return base;
+            // Built forward as bars arrive, not again from the first on every read:
+            // a Heikin-Ashi request on the chart's own series is read on every bar.
+            const key = this.secKey(symbol, resolution);
+            let ha = this.heikinAshi.get(key);
+            if (!ha) this.heikinAshi.set(key, ha = new HeikinAshiSeries());
+            return ha.of(base);
+        }
         // Host-supplied data always wins: it is real data for the context the
         // script asked for, and a derivation is only ever a fallback.
         //
@@ -4306,29 +5512,68 @@ export class Context {
         // periods of their own length is the identity only while every bar
         // sits on its period's boundary, and a feed with its own session
         // offset does not.
-        let candles = this.securityData.get(this.secKey(symbol, resolution))
+        const key0 = this.dataKey(symbol, resolution), supplied = this.securityData.get(key0);
+        let candles = supplied
             ?? (this.isOwnChartSeries(symbol, resolution) ? this.chartBars : undefined);
         if (!candles) {
             candles = this.deriveSecurityData(symbol, resolution, lookaheadOn);
-            if (candles) this.derivedSecurities.add(this.secKey(symbol, resolution));
+            // Named as a host would supply it: a chart symbol with modifiers on a 24x7 chart is the plain chart key.
+            if (candles) this.derivedSecurities.add(this.secKey(this.plainChartSymbol(symbol) ?? symbol, resolution));
         }
-        if (!candles) return candles;
-        // heikinashi(tickerid) marks the symbol rather than wrapping the series,
-        // which is how Pine models it — so the transform belongs here, at the
-        // point the candles are read, and every security() behaviour above it
-        // (alignment, no-lookahead, per-call-site state) is unchanged.
-        if (!symbol.startsWith(HEIKINASHI)) return candles;
-        // Built forward as bars arrive, not again from the first on every read:
-        // a Heikin-Ashi request on the chart's own series is read on every bar.
+        return candles;
+    }
+
+    /** Renko bricks and Line Break lines built so far, keyed like `securityData`. */
+    private chartTypes: Map<string, { src: readonly SecurityCandle[]; len: number; last: number; out: ChartTypeCandles }> = new Map();
+
+    /**
+     * A Renko or Line Break request: the base symbol's candles at `resolution`, transformed.
+     *
+     * TradingView builds the series once, from the whole history, and keeps only its last bricks
+     * (chartTypes.ts), so a history run transforms the run's whole dataset when the base is the chart's
+     * own series; `request.security` shows only the bricks and lines a chart bar may see (stdlib/mtf.ts).
+     */
+    private chartTypeData(symbol: string, ct: NonNullable<ReturnType<typeof parseChartType>>, resolution: string): ChartTypeCandles | undefined {
+        // A Traditional box of na or <= 0 stops the script when it is requested, in v1-v6 (TradingView, probes
+        // r4rev-2026-12 h_na, h_z: na gives RE10060 "Invalid symbol: <the renko ticker>", 0 gives RE10001
+        // "Invalid value of the 'param' argument (0.0) in the 'renko' function. It must be > 0.").
+        if (ct.spec.kind === "renko" && ct.spec.style === "Traditional") {
+            const box = ct.spec.param;
+            if (Number.isNaN(box)) throw new Error(`Invalid symbol: ${symbol}`);
+            if (!(box > 0)) {
+                const shown = Number.isInteger(box) ? box.toFixed(1) : String(box);
+                throw new Error(`Invalid value of the 'param' argument (${shown}) in the 'renko' function. It must be > 0.`);
+            }
+        }
+        if (ct.spec.kind === "renko" && ct.spec.style !== "Traditional") {
+            throw new Error(`renko: the "${ct.spec.style}" box size is computed and cached by TradingView's servers and ` +
+                `cannot be reproduced from the candles; only "Traditional" Renko is built here. See runtime/v1/stdlib/chart.ts.`);
+        }
+        let base: readonly SecurityCandle[] | undefined = this.getSecurityData(ct.base, resolution);
+        if (!base || base.length === 0) return undefined;
+        const ahead = this.chartAhead as readonly SecurityCandle[] | null;
+        if (base === this.chartBars && ahead && ahead.length >= base.length
+            && ahead[base.length - 1]?.time === base[base.length - 1]?.time) base = ahead;
         const key = this.secKey(symbol, resolution);
-        let ha = this.heikinAshi.get(key);
-        if (!ha) this.heikinAshi.set(key, ha = new HeikinAshiSeries());
-        return ha.of(candles);
+        const lastClose = base[base.length - 1].close;
+        const have = this.chartTypes.get(key);
+        if (have && have.src === base && have.len === base.length && have.last === lastClose) return have.out;
+        const out = buildChartType(base, ct.spec);
+        this.chartTypes.set(key, { src: base, len: base.length, last: lastClose, out });
+        return out;
     }
 
     /** Records a (symbol, resolution) the script needs but hasn't been given. */
     public requestSecurity(symbol: string, resolution: string): void {
-        (this.main ?? this).requestedSecurities.add(this.secKey(symbol, resolution));
+        // Renko, Line Break and Heikin-Ashi are built from the base symbol's candles: those are what a host is asked for.
+        symbol = parseChartType(symbol)?.base ?? symbol;
+        if (symbol.startsWith(HEIKINASHI)) symbol = symbol.slice(HEIKINASHI.length);
+        const root = this.main ?? this;
+        // A replaced symbol default (`input.symbol("SPY")` read as `BATS:SPY`) is asked for as the script wrote it, the
+        // name a host can serve; `dataKey` finds the data under it (PR #46 review).
+        symbol = root.symbolAliases.get(symbol) ?? symbol;
+        // A chart symbol with modifiers on a 24x7 chart asks the host for the plain chart key.
+        root.requestedSecurities.add(root.secKey(root.plainChartSymbol(symbol) ?? symbol, resolution));
     }
 
     /**
@@ -4352,7 +5597,8 @@ export class Context {
         // Every spelling of the chart's own symbol — the ticker id, the bare
         // ticker, "" — gets the chart's facts and reports the chart's ticker id,
         // the rule getSecurityData already uses to serve it the chart's bars.
-        const chart = this.isChartSymbol(symbol);
+        // A Renko or Line Break id of the chart's symbol gets the chart's facts too.
+        const chart = this.isChartSymbol(parseChartType(symbol)?.base ?? symbol);
         if (chart) {
             sub.mintick = this.mintick; sub.currency = this.currency; sub.basecurrency = this.basecurrency;
             sub.description = this.description; sub.symbolType = this.symbolType; sub.symbolRoot = this.symbolRoot;
@@ -4360,6 +5606,10 @@ export class Context {
             sub.isin = this.isin; sub.currentContract = this.currentContract;
         }
         sub.symbol = chart ? this.symbol : symbol;
+        // A ticker id carrying a session reports it in `syminfo.session` (probes _probes/r3a-2026-12/x2, v5 and v6:
+        // ticker.new(prefix, ticker, session.extended) on BINANCE:BTCUSDT gives "extended" there).
+        const sessionMod = parseTickerId(symbol).mods.session;
+        sub.sessionType = sessionMod === "extended" || sessionMod === "regular" ? sessionMod : this.sessionType;
         // The script's inputs have the chart's values in every context: a context run
         // (`runInContext`) executes the input calls again there.
         sub.userInputs = (this.main ?? this).userInputs;
@@ -4383,6 +5633,11 @@ export class Context {
 
     /** The compiled script body, set by `compile` (runtime/v1/index.ts) on the chart's context. */
     public __main: (() => any) | null = null;
+    /** The body with the guards of a slice's statements decided (see `runInContext`); set with `__main`. */
+    public __mainFor: ((mask: Uint8Array) => () => any) | null = null;
+    /** A hash of the compiled script's JavaScript, set with `__main`. */
+    public __scriptHash = "";
+    private maskMains = new WeakMap<Uint8Array, () => any>();
 
     /**
      * Set on a sub-context while the script runs in it for one requested bar:
@@ -4393,12 +5648,158 @@ export class Context {
         key: string; path: string;
         hit: boolean; value: any;
         pathHit: boolean; pathValue: any;
+        /** A run for a whole group of call sites: what it found at each (see `RunGroup`). */
+        group?: RunGroup; rec?: RunRecord;
+        /** The statements this run executes, by id; null: all of them (see `inSlice`). */
+        slice: Uint8Array | null;
+        /** The statements the expressions this run is for can depend on (1), by id; null: unknown (see `extraStatement`). */
+        marks: Uint8Array | null;
     } | null = null;
 
-    /** Marks a requested expression to be evaluated by running the script in the requested context. */
-    public inContext<T extends () => any>(thunk: T): T {
+    /**
+     * Marks a requested expression to be evaluated by running the script in the requested context.
+     * `slice` is the index of the statements that run needs, in the table the script declared (`declareSlices`);
+     * without one the run is the whole script.
+     */
+    public inContext<T extends () => any>(thunk: T, slice?: number, closed?: number, contextKey?: () => any[]): T {
         (thunk as any).__inContext = true;
+        if (slice !== undefined) (thunk as any).__slice = slice;
+        // 1: closed (reads nothing of the function around it); 2: and reads no script variable that differs by context;
+        // 3: and the script variables it reads that differ by context are constant within one, `contextKey` gives their values.
+        if (closed) {
+            (thunk as any).__closed = true;
+            if (closed === 2) (thunk as any).__pure = true;
+            if (closed === 3 && contextKey) (thunk as any).__contextKey = contextKey;
+        }
         return thunk;
+    }
+
+    // ── Dependency slices of the script run in a requested context ──────────
+    //
+    // The transpiler (transpiler/common/passes/SliceAnalysis.ts) names, for each such expression, the
+    // script-level statements it depends on, and emits every statement behind `ctx.inSlice(id)`. A run executes
+    // the statements of the slices of the call sites it is for; the chart's own run, and a run whose
+    // sites have no slice, execute all of them. The result of a run is the same either way.
+
+    private sliceTable: {
+        count: number; lists: number[][]; keys: number[]; cond: SliceCond; byKey: Map<number, Uint8Array>;
+        /** Sites whose list only marks (`marksOf`): they have no slice, and run the whole script. */
+        markOnly: Set<number>;
+        /** Whether a run needs its marks: some request reads `syminfo.*` / `timeframe.*` (`extraStatement`). */
+        marking: boolean;
+    } | null = null;
+
+    /** Whether the declared slices' runs need their marks (`extraStatement`). */
+    public slicesMark(): boolean { return (this.main ?? this).sliceTable?.marking ?? false; }
+
+    /** Forgets the slices of the script this context ran before. */
+    public clearSlices(): void { this.sliceTable = null; }
+
+    /**
+     * Declared by the script on each bar: `sites[k]` are the statement ids (of `count`) of slice `k`. `sym`, `tf` and
+     * `both` are what a run for another symbol, another timeframe, or either adds (null: such a run is the whole script).
+     */
+    public declareSlices(count: number, table: () => { sites: number[][]; keys: number[]; markOnly?: number[] } & SliceCond): void {
+        const root = this.main ?? this;
+        if (root.sliceTable !== null) return;
+        const { sites, keys, sym, tf, both, markOnly } = table();
+        const marking = [sym, tf, both].some((l) => l === null || l.length > 0);
+        root.sliceTable = { count, lists: sites, keys, cond: { sym, tf, both }, byKey: new Map(), markOnly: new Set(markOnly ?? []), marking };
+        // Learned per script, by its emitted JavaScript (`compile`); a body run without one learns for itself.
+        const id = root.__scriptHash;
+        let known = id ? learnedByScript.get(id) : undefined;
+        if (!known) {
+            known = new Map();
+            if (id) {
+                if (learnedByScript.size >= 32) learnedByScript.delete(learnedByScript.keys().next().value!);
+                learnedByScript.set(id, known);
+            }
+        }
+        root.learnedSites = known;
+    }
+
+    /** Whether the statement `id` runs: always on the chart, and in a requested-context run when its slice holds it. */
+    public inSlice(id: number): boolean {
+        const run = this.contextRun!;
+        const slice = run.slice, marks = run.marks;
+        this.extraStatement = marks !== null && marks[id] !== 1;
+        return slice === null || slice[id] !== 0;
+    }
+
+    /**
+     * Whether the statement a requested-context run is executing is one the expressions the run is for cannot depend
+     * on (the run's marks, `marksOf`): a sliced run keeps it only because it makes a request that reads `syminfo.*` /
+     * `timeframe.*` (mask value 2, `groupMask`), and a run of the whole script (slicing off, a site with no slice)
+     * meets it anyway. TradingView evaluates only what the expression depends on: a request there whose timeframe is
+     * invalid in that context raises nothing (probe fx1-2026-12/e5 e5n-v6, e5n-v4; fx12r-2026-12/A t10 v5/v6 and,
+     * reading an array, t11 v4/v5/v6), where one the expression reads raises RE10061 (e5nb-v6). Decided from the
+     * marks alone, so it is the same whether the run is sliced or not.
+     */
+    public extraStatement = false;
+
+    /** The guard of statement `id` in a body specialized to a mask (`compile`): it runs, and is marked. */
+    public markStatement(id: number): boolean {
+        const marks = this.contextRun?.marks ?? null;
+        this.extraStatement = marks !== null && marks[id] !== 1;
+        return true;
+    }
+
+    /** The slice a requested expression was marked with (an index into the declared table), or null for the whole script. */
+    public sliceOf(thunk: () => any): number | null {
+        const k = (thunk as any).__slice;
+        const table = (this.main ?? this).sliceTable;
+        return k === undefined || table === null || !securitySlicing || !table.lists[k] || table.markOnly.has(k) ? null : k;
+    }
+
+    /**
+     * The site whose statement list marks a requested expression's runs (`extraStatement`), with slicing on or off and
+     * for a site with no slice; null when the script declared none, or no request needs marks.
+     */
+    public markOf(thunk: () => any): number | null {
+        const k = (thunk as any).__slice;
+        const table = (this.main ?? this).sliceTable;
+        return k === undefined || table === null || !table.marking || !table.lists[k] ? null : k;
+    }
+
+    /** The marks of a run for site `site` (`markOf`): its list, as a mask. */
+    private marksOf(site: number): Uint8Array {
+        const table = (this.main ?? this).sliceTable!;
+        const out = new Uint8Array(table.count);
+        for (const id of table.lists[site]) out[id] = 1;
+        return out;
+    }
+
+    /**
+     * The statements a requested context's run executes for site `site` of the sites that ask for `symbol` at
+     * `resolution`: the slices of every site written with the same symbol and timeframe arguments (sites that share a
+     * requested context share its run, and one that joins after the run has started cannot add statements to it;
+     * arguments the transpiler cannot read as constants all count as one), and for a symbol or timeframe other than
+     * the chart's the requests that read `syminfo.*` / `timeframe.*` there. A lower timeframe runs ahead of the chart
+     * on its first evaluation, so no other site can join it: its run is its own site's slice. With
+     * `setRunGroupUnion(false)` every site's mask is its own. A copy: the caller widens it. Null: the whole script.
+     */
+    private groupMask(site: number, symbol: string, resolution: string): Uint8Array | null {
+        const root = this.main ?? this;
+        const table = root.sliceTable!;
+        const want = specSeconds(resolution), have = specSeconds(String(root.resolution));
+        const lower = want < have;
+        const key = lower || !runGroupUnion ? -1 - site : table.keys[site];
+        let mask = table.byKey.get(key);
+        if (!mask) {
+            table.byKey.set(key, mask = new Uint8Array(table.count));
+            if (lower || !runGroupUnion) for (const id of table.lists[site]) mask[id] = 1;
+            else table.keys.forEach((k, i) => { if (k === key && !table.markOnly.has(i)) for (const id of table.lists[i]) mask![id] = 1; });
+        }
+        // A request met in a run for the chart's own symbol and timeframe asks for what the chart's own run asks, and
+        // is skipped; for another symbol or timeframe it reads `syminfo.*` / `timeframe.*` there, and is kept.
+        const symDiff = !root.isChartSymbol(symbol);
+        const tfDiff = !(Number.isFinite(want) && Number.isFinite(have) && want === have);
+        if (!symDiff && !tfDiff) return mask.slice();
+        const extra = [symDiff ? table.cond.sym : [], tfDiff ? table.cond.tf : [], table.cond.both];
+        if (extra.some((e) => e === null)) return null;
+        const out = mask.slice();
+        for (const list of extra) for (const id of list!) if (out[id] === 0) out[id] = 2;
+        return out;
     }
 
     /**
@@ -4411,9 +5812,61 @@ export class Context {
      * request and `cnt := w`, `request.security("240", cnt)` equals `w` on all 300
      * bars, where the weekly call read as `close` in the 240 context gave the 240 close).
      */
+    /**
+     * The symbol or timeframe (`kind`) a request call site asks for. In v1-v5 a request met while the script runs
+     * in another request's context (`contextRun`) asks for what its arguments read ON THE CHART, whatever they read
+     * in that context; v6 evaluates them in the context. TradingView probes _probes/r3reg-2026-12 (BINANCE:BTCUSDT
+     * 1h): with `x = security(tickerid, <tf>, ema(close, 28))` and `y = security(tickerid, "D", x)`, <tf> being
+     * `timeframe.period` / `period`, a global set from it, `tostring(timeframe.multiplier)`, `timeframe.isintraday ?
+     * "60" : "240"` or `timeframe.period == "60" ? "60" : "240"`, y equals the literal "60" request's on every bar
+     * in v1 to v5 (A, B), and the "D" / "240" / "1" request's in v6 (A, B); `security("BINANCE:ETHUSDT", "D", x)`
+     * with `x = security(tickerid, "60", close)` is the BTCUSDT daily close in v3 to v5 (C), not ETHUSDT's, and
+     * ETHUSDT's in v6.
+     * The chart's run records each site's value; a site met with several on the chart, or not yet, keeps its own.
+     */
+    /** `timeframe.period` as the chart reads it (the transpiler's chartPeriodIfNested): `own` on the chart itself. */
+    public chartPeriod(own: string): string {
+        const root = this.main;
+        if (!root) return own;
+        const r = String(root.resolution);
+        return /^1[DWM]$/i.test(r) ? r.slice(1) : r;
+    }
+
+    public asOnChart(path: string, kind: "sym" | "tf", value: string): string {
+        if ((this.profile?.version ?? 6) >= 6) return value;
+        const root = this.main ?? this, k = `${kind}|${path}`;
+        if (!this.main && !this.contextRun) {
+            const seen = root.chartRequestArgs.get(k);
+            if (seen === undefined) root.chartRequestArgs.set(k, value);
+            else if (seen !== null && seen !== value) root.chartRequestArgs.set(k, null);
+            return value;
+        }
+        if (!this.contextRun) return value;
+        const seen = root.chartRequestArgs.get(k);
+        return typeof seen === "string" ? seen : value;
+    }
+
     public contextRunSite(key: string, expression: () => any): { value: any } | null {
         const run = this.contextRun;
         if (!run) return null;
+        if (run.rec) {
+            // One run serves every call site of its group that reads script state: each is evaluated in place
+            // where the run reaches it, as the site the run is for is.
+            if ((expression as any).__inContext !== true) return null;
+            const g = run.group!, rec = run.rec;
+            if (key.endsWith(g.suffix)) {
+                const v = Context.securityValue(expression());
+                if (!rec.hits.has(key)) rec.hits.set(key, v);
+                return { value: v };
+            }
+            const path = this.currentCallKey();
+            if (g.paths.has(path)) {
+                const v = Context.securityValue(expression());
+                if (!rec.pathHits.has(path)) rec.pathHits.set(path, v);
+                return { value: v };
+            }
+            return null;
+        }
         if (key === run.key) {
             const v = Context.securityValue(expression());
             if (!run.hit) { run.hit = true; run.value = v; }
@@ -4430,15 +5883,87 @@ export class Context {
     }
 
     /**
+     * Joins a call site (its `request.security` state `st`) to the group of sites whose requested context
+     * runs the script over the same requested bars (same symbol, timeframe and first bar). Those contexts
+     * would run the script identically, each keeping its whole history: with N sites N copies, which ran a
+     * 17,000-bar script out of memory. A group runs it once per requested bar and records the value at every
+     * site the run reaches, for each site's own loop to read.
+     */
+    public joinRunGroup(st: { sub: Context; group?: RunGroup }, symbol: string, resolution: string, firstBar: number, path: string, site: number | null = null, markSite: number | null = null): void {
+        const sig = `${symbol}@${resolution}|${firstBar}`;
+        if (site !== null && this.learnedSites) { let known = this.learnedSites.get(sig); if (!known) this.learnedSites.set(sig, known = new Set()); known.add(site); }
+        if (st.group?.sig === sig) { st.group.paths.add(path); this.addMarks(st.group, markSite); return; }
+        // The first bar of a request is not final until a bar is evaluated (`securityFirstBar`): a site that
+        // moves to another group starts a context of its own, not the one it left, which others may be running.
+        if (st.group) { st.group.members.delete(st); st.sub = this.securitySubContext(symbol, resolution); }
+        let g: RunGroup | undefined;
+        for (const other of this.runGroups.values()) {
+            // A group that has dropped the records of its early bars cannot serve a site that starts from the first.
+            // One that has run without the statements this site needs cannot either: its records lack their values.
+            if (other.sig === sig && !other.pruned && (!other.ran || other.mask === null || (site !== null && this.sliceCovered(other.mask, site)))) { g = other; break; }
+        }
+        const joined = g !== undefined;
+        if (!g) {
+            g = { sig, suffix: `|${symbol}@${resolution}`, sub: st.sub, records: new Map(), members: new Map(), paths: new Set(), pruned: false, mask: null, ran: false,
+                marks: markSite !== null ? this.marksOf(markSite) : null };
+            this.runGroups.set(!this.runGroups.has(sig) ? sig : `${sig}#${this.runGroups.size}`, g);
+            g.mask = site !== null ? this.groupMask(site, symbol, resolution) : null;
+            if (g.mask !== null && runGroupUnion && !(specSeconds(resolution) < specSeconds(String(this.resolution)))) {
+                for (const other of this.learnedSites?.get(sig) ?? []) {
+                    if (!this.sliceTable?.lists[other]) continue;
+                    const own = this.groupMask(other, symbol, resolution);
+                    if (own === null) { g.mask = null; break; }
+                    for (let i = 0; i < own.length; i++) if (own[i] === 1 || (own[i] === 2 && g.mask[i] === 0)) g.mask[i] = own[i];
+                }
+            }
+        } else if (g.mask !== null) {
+            // The group has not run yet, or its run covers the site: it runs what any of its sites needs.
+            const own = site !== null ? this.groupMask(site, symbol, resolution) : null;
+            if (own === null) g.mask = null;
+            else if (!g.ran) { for (let i = 0; i < own.length; i++) if (own[i] === 1 || (own[i] === 2 && g.mask[i] === 0)) g.mask[i] = own[i]; (this.main ?? this).maskMains.delete(g.mask); }
+        }
+        if (joined) this.addMarks(g, markSite);
+        st.sub = g.sub; st.group = g;
+        g.members.set(st, -Infinity);
+        g.paths.add(path);
+    }
+
+    /** A site joins group `g`'s run: what its expression can depend on joins the run's marks (none known: no marks). */
+    private addMarks(g: RunGroup, markSite: number | null): void {
+        if (g.marks === null) return;
+        if (markSite === null) { g.marks = null; return; }
+        for (const id of (this.main ?? this).sliceTable!.lists[markSite]) g.marks[id] = 1;
+    }
+
+    /**
      * Runs the script on `sub`'s current bar and returns the value of the call
      * `site` asks for. A run that does not reach the call (it sits under a
-     * condition false in this context) answers the chart's thunk, read in `sub`.
+     * condition false in this context) answers the chart's thunk, read in `sub`. With a `group`, the run is
+     * for all its sites: what it finds goes to `rec`.
      */
-    private runInContext(sub: Context, site: { key: string; path: string }, thunk: () => any): any {
+    private runInContext(sub: Context, site: { key: string; path: string }, thunk: () => any, group?: RunGroup, rec?: RunRecord): any {
         const root = this.main ?? this;
-        const main = root.__main!;
         const outer = sub.contextRun;
-        const run = sub.contextRun = { key: site.key, path: site.path, hit: false, value: undefined, pathHit: false, pathValue: undefined };
+        const own = group ? null : this.sliceOf(thunk);
+        const slice = group ? group.mask : own !== null ? this.groupMask(own, sub.symbol, String(sub.resolution)) : null;
+        // A group's run is repeated for every requested bar over the same statements: it runs the body specialized
+        // to them, unless they are most of the script (the guarded body is then as quick, and smaller).
+        let main = root.__main!;
+        if (group && slice !== null && root.__mainFor) {
+            let m = root.maskMains.get(slice);
+            if (!m) {
+                let ones = 0;
+                for (let i = 0; i < slice.length; i++) ones += slice[i] !== 0 ? 1 : 0;
+                m = ones > slice.length * 0.6 ? main : root.__mainFor(slice);
+                root.maskMains.set(slice, m);
+            }
+            main = m;
+        }
+        // Marks are what the run's sites' expressions depend on, whether or not the run is sliced (`extraStatement`).
+        const markSite = group ? null : this.markOf(thunk);
+        const marks = group ? group.marks : markSite !== null ? this.marksOf(markSite) : null;
+        const run = sub.contextRun = { key: site.key, path: site.path, hit: false, value: undefined, pathHit: false, pathValue: undefined, group, rec, slice, marks };
+        sub.extraStatement = false;
         // The same body takes the same rollback points: a call the chart's run knows to
         // repeat is the one that repeats here, and one found here starts the run over
         // knowing it, as on the chart (`repeatingSites`, Session.runHistory).
@@ -4451,7 +5976,18 @@ export class Context {
         } finally {
             sub.contextRun = outer;
         }
-        return run.hit ? run.value : run.pathHit ? run.pathValue : thunk();
+        // A group's run is for every site of it: each reads its own record, and the chart's thunk is not evaluated here.
+        if (rec) return undefined;
+        if (run.hit) return run.value;
+        if (run.pathHit) return run.pathValue;
+        // The run did not reach the call: the thunk is evaluated here, reading this context's own script variables.
+        root.ranWithoutHit = true;
+        return thunk();
+    }
+
+    /** Whether a run over `mask` executes every statement of site `site`'s slice. */
+    private sliceCovered(mask: Uint8Array, site: number): boolean {
+        return (this.main ?? this).sliceTable!.lists[site].every((id) => mask[id] === 1);
     }
 
     /** A requested expression's value as `request.security` returns it; see `evalSecurityBar`. */
@@ -4469,10 +6005,23 @@ export class Context {
         // Number() made every UDT result na (TradingView capture, Market Matrix:
         // a `HtfSnap` returned from request.security("D", ...) is not na there).
         if (num !== null && typeof num === "object") return num;
+        // An na object (a UDT `x[1]` on the first bar, `S s = na`) is null here, and Number(null) is 0:
+        // the result read as a real value, so `na(r)` was false and `r.field` raised RE10041
+        // (TradingView probes _probes/r3a-2026-12/e6: na there, v5 and v6).
+        if (num === null || num === undefined) return NaN;
         return Number(num);
     }
 
     /** Stable key for the current call site (used for per-`security()` HTF state). */
+    /**
+     * TradingView's cap on distinct requests (40 here; RE10137 in v6, a compile error "Script requests too
+     * many securities" in v1-v5, see the transpiler's enforceRequestLimit) is NOT enforced at run time. v1-v5
+     * count at compile time, and only requests whose value is used. v6's message ties the limit to the
+     * user's plan ("You can increase the limit by upgrading your plan"), and plan restrictions are not copied.
+     * The call is kept as the place the mtf/request code reports each distinct request.
+     */
+    public countUniqueRequest(_key: string): void {}
+
     public currentCallKey(): string {
         return this.callStack.length > 0 ? this.callStack.path : "global";
     }
@@ -4491,6 +6040,7 @@ export class Context {
     public evalSecurityBar(
         sub: Context, bar: SecurityCandle, thunk: () => any, provisional = false,
         site?: { key: string; path: string },
+        group?: RunGroup, member?: object,
     ): any {
         const sb = this.__sandbox;
         if (!sb) return NaN;
@@ -4500,7 +6050,12 @@ export class Context {
             open: sb[P + "open"], high: sb[P + "high"], low: sb[P + "low"],
             close: sb[P + "close"], volume: sb[P + "volume"], time: sb[P + "time"],
         };
+        // The bar counter is the requested context's own (TradingView probe t12: 0 at its first kept bar), under
+        // the name the version spells it with; the other is banned and throws on read.
+        const counters = ["bar_index", "n"].filter((n) => !this.profile.banned.has(n)).map((n) => P + n);
+        const savedCounters = counters.map((k) => sb[k]);
         sb.ctx = sub;
+        for (const k of counters) sb[k] = sub.vars.get(P + "bar_index");
         sb[P + "open"] = sub.vars.get(P + "open");
         sb[P + "high"] = sub.vars.get(P + "high");
         sb[P + "low"] = sub.vars.get(P + "low");
@@ -4518,6 +6073,35 @@ export class Context {
             // the state before it on every evaluation (`applyTick`), and committed
             // (`commitBar`) when it is evaluated for good.
             const forming = provisional || sub.committedSnapshot !== null;
+            if (group && member && site && (thunk as any).__inContext === true && (this.main ?? this).__main && !this.contextRun) {
+                // A bar another site of the group has run for good is not run again. A forming bar is run on
+                // every evaluation, from its rollback point, and read back by the one that is run.
+                let rec = provisional ? undefined : group.records.get(bar.time);
+                if (!rec) {
+                    group.ran = true;
+                    rec = { hits: new Map(), pathHits: new Map() };
+                    if (forming) sub.applyTick(bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume);
+                    else sub.setBar(bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume);
+                    this.runInContext(sub, { key: "", path: "" }, thunk, group, rec);
+                    if (provisional) { /* stays forming */ }
+                    else {
+                        if (forming) sub.commitBar(); else sub.finalizeBar();
+                        group.records.set(bar.time, rec);
+                    }
+                }
+                const hit = rec.hits.has(site.key) || rec.pathHits.has(site.path);
+                if (!hit) (this.main ?? this).ranWithoutHit = true;
+                const v = rec.hits.has(site.key) ? rec.hits.get(site.key)
+                    : rec.pathHits.has(site.path) ? rec.pathHits.get(site.path) : thunk();
+                if (!provisional) group.members.set(member, bar.time);
+                if (group.records.size > 64) {
+                    // Records every member has read are dropped; a member yet to read one holds it.
+                    let upTo = Infinity;
+                    for (const at of group.members.values()) if (at < upTo) upTo = at;
+                    for (const at of group.records.keys()) { if (at > upTo) break; group.records.delete(at); group.pruned = true; }
+                }
+                return Context.securityValue(v);
+            }
             if (forming) sub.applyTick(bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume);
             else sub.setBar(bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume);
             // A request made while the script already runs in a requested context
@@ -4536,8 +6120,63 @@ export class Context {
             sb.ctx = saved.ctx;
             sb[P + "open"] = saved.open; sb[P + "high"] = saved.high; sb[P + "low"] = saved.low;
             sb[P + "close"] = saved.close; sb[P + "volume"] = saved.volume; sb[P + "time"] = saved.time;
+            counters.forEach((k, i) => { sb[k] = savedCounters[i]; });
         }
     }
+}
+
+
+/** What a requested-context run for another symbol (`sym`), timeframe (`tf`) or either (`both`) executes besides the sites' slices. */
+interface SliceCond { sym: number[] | null; tf: number[] | null; both: number[] | null }
+
+/**
+ * Whether a requested-context run executes only the statements its request depends on (the default).
+ * Off, every such run is the whole script: the reference the sliced run must equal.
+ */
+// Each shortcut has its own switch (an environment variable set to 0, or the setter) so a difference can be bisected.
+const learnedByScript = new Map<string, Map<string, Set<number>>>();
+// The variables are read once, when the module is imported (the setters below change a switch later). A browser and a
+// Web Worker have no `process`: every switch is then on.
+const env = typeof process !== "undefined" ? process.env : undefined;
+let securitySlicing = env?.PINE_SLICING !== "0";
+let nestedSharing = env?.PINE_NESTED_SHARE !== "0";
+let runGroupUnion = env?.PINE_RUN_UNION !== "0";
+/** Whether the sites of a requested context share one run over the union of their slices (off: per call-site text key). */
+export function setRunGroupUnion(enabled: boolean): void { runGroupUnion = enabled; }
+/** Whether a request made inside a requested context, asked the same way from several, is evaluated once. */
+export function setNestedSharing(enabled: boolean): void { nestedSharing = enabled; }
+export function nestedSharingOn(): boolean { return nestedSharing && securitySlicing; }
+
+/** A nested request's requested context and the value it gave at each requested bar (by the bar's time). */
+export interface SharedNested { sub: Context; values: Map<number, any>; newest: number; /** A bar was answered by the evaluating context's own thunk, not by the shared run: readers leave. */ poisoned?: boolean; }
+// Once a shared record holds more than `cap` bar times, all but the newest `keep` are dropped (as a requested context's series are).
+let nestedCapacity = { cap: 20002, keep: 10001 };
+export function setNestedCap(cap: number, keep: number = Math.floor(cap / 2)): void { nestedCapacity = { cap, keep }; }
+export function nestedCap(): { cap: number; keep: number } { return nestedCapacity; }
+export function setSecuritySlicing(enabled: boolean): void { securitySlicing = enabled; }
+
+/** What one run of the script in a requested context found at each call site it reached. */
+export interface RunRecord { hits: Map<string, any>; pathHits: Map<string, any> }
+
+/** Call sites whose requested context runs the script once for all of them (`Context.joinRunGroup`). */
+export interface RunGroup {
+    sig: string;
+    /** `|symbol@timeframe`: the end of the key of every call site of the group. */
+    suffix: string;
+    sub: Context;
+    /** By requested bar time; ascending. */
+    records: Map<number, RunRecord>;
+    /** Each site (its state) and the time of the last bar it read. */
+    members: Map<object, number>;
+    paths: Set<string>;
+    /** Records of early bars have been dropped. */
+    pruned: boolean;
+    /** The statements its run executes (the union of its members' slices); null: all of them. */
+    mask: Uint8Array | null;
+    /** The script has run in its context. */
+    ran: boolean;
+    /** What the expressions of the sites that joined can depend on (`Context.marksOf`); null: unknown. */
+    marks: Uint8Array | null;
 }
 
 

@@ -63,15 +63,14 @@ describe("Pine Script v2 'for' Loop Transpilation & Execution", () => {
         assert.strictEqual(getVarValue(ctx, "sum"), 25);
     });
 
-    it("should handle auto-reversal with an explicit negative 'by' step", () => {
+    it("should refuse an explicit negative 'by' step (TradingView RE10021, probes vprobe-errorsE-2026-12)", () => {
         const pine = [
             'sum = 0',
             'for i = 10 to 1 by -2',
             '    sum := sum + i'
         ].join('\n');
         
-        const { ctx } = executePine(pine);
-        assert.strictEqual(getVarValue(ctx, "sum"), 30);
+        assert.throws(() => executePine(pine), /'step' in loop must be greater than zero\./);
     });
 
     it("should handle dynamic runtime bounds correctly", () => {

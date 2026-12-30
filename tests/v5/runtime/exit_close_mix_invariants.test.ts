@@ -58,7 +58,8 @@ function script(version: number, pyramiding: number, rand: () => number) {
     else if (r < 0.64) op = `strategy.exit("x${pick([1, 2])}", from_entry = "${id}", qty_percent = ${pick([25, 50, 100])}, stop = close - ${pick([1, 3])})`;
     else if (r < 0.69) op = `strategy.exit("x${pick([1, 2])}", qty_percent = ${pick([30, 50])}, limit = close + ${pick([1, 2])}, stop = close - ${pick([2, 5])})`;
     else if (r < 0.82) op = `strategy.close("${id}")`;
-    else if (r < 0.88) op = `strategy.close("${id}", qty = 1)`;
+    // TradingView refuses `strategy.close(id, qty = ...)` before v4 ("Unknown argument `qty`", vprobe-tradesfix-2026-12/b1 28_v3_cpo).
+    else if (r < 0.88) op = version < 4 ? `strategy.close("${id}")` : `strategy.close("${id}", qty = 1)`;
     else if (r < 0.91) op = `strategy.close_all()`;
     if (op) lines.push(`if bar_index == ${bar}`, `    ${op}`);
   }

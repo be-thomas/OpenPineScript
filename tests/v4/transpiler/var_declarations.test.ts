@@ -95,14 +95,20 @@ describe("typed declarations", () => {
     expect(Number.isNaN(run(src, [1, 2], "x"))).toBe(true);
   });
 
-  it("accepts a qualifier before the type", () => {
-    const src = HEAD + "series float y = close\n";
-    expect(run(src, [1, 2, 3], "y")).toBe(3);
+  // TradingView v4 (vprobe-plots3-2026-12 ce/a4_series_*): `series` is refused like `simple` and `const`.
+  it("refuses a qualifier before the type", () => {
+    expect(() => run(HEAD + "series float y = close\n", [1, 2, 3], "y")).toThrow("'series' is not a valid type keyword in variable declaration");
   });
 
-  it("accepts a bare qualifier with no type", () => {
-    const src = HEAD + "simple z = close\n";
-    expect(run(src, [1, 2, 4], "z")).toBe(4);
+  it("refuses `series` with no type", () => {
+    expect(() => run(HEAD + "series z = close\n", [1, 2, 4], "z")).toThrow("'series' is not a valid type keyword in variable declaration");
+  });
+
+  // TradingView v4 (vprobe-plots2-2026-12 ce/q4a, q4b): "'simple' is not a valid type keyword in variable declaration".
+  it("refuses `simple` and `const` with no type", () => {
+    for (const kw of ["simple", "const"]) {
+      expect(() => run(HEAD + `${kw} z = close\n`, [1, 2, 4], "z")).toThrow(`'${kw}' is not a valid type keyword in variable declaration`);
+    }
   });
 });
 

@@ -98,11 +98,18 @@ describe("the indentation is required", () => {
 });
 
 describe("every version", () => {
-  for (const version of [1, 2, 3, 4, 5]) {
+  for (const version of [3, 4, 5]) {
     it(`v${version} folds the wrap`, () => {
       expect(read('x = "a\n b"', version)).toBe("a b");
     });
   }
+  // TradingView, vprobe-errorsAB-2026-12: v2 drops the wrap ("A- B"), v1 refuses a wrapped string.
+  it("v2 folds the wrap to nothing", () => {
+    expect(read('x = "a\n b"', 2)).toBe("ab");
+  });
+  it("v1 refuses a wrapped string", () => {
+    expect(() => read('x = "a\n b"', 1)).toThrow(/Script could not be translated from: null/);
+  });
 });
 
 describe("it is a wrap, not a statement break", () => {

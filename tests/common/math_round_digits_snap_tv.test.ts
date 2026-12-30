@@ -34,3 +34,41 @@ describe("math.round(x, digits): values just below a half (TradingView logs)", (
     expect(round(1234567.125 - 1e-9, 2)).toBe(1234567.12);
   });
 });
+
+/**
+ * Values whose double lies a hair below a half that the shortest decimal form hides (76521.025 is
+ * 76521.02499999999418...): TradingView Pine Logs on v5 and v6 (_probes/r2d-2026-12 round-v5, round2-v6,
+ * BINANCE:BTCUSDT 1D/1h, 2026-12-25). Only the fraction of |x| is shifted, so the deficit survives: up when
+ * it is within 1e-10 below a half (45317.835, 8.7e-11 below in x*100), down from about 1e-10 (43661.8975,
+ * 8.7e-10 below in x*1000, although 43661.8975 * 1000 is exactly 43661897.5 in binary).
+ */
+describe("math.round(x, digits): binary deficits the decimal form hides (r2d probes, v5 and v6)", () => {
+  const vals = [76521.025, 43661.8975, 80091.775, 46797.605, 1.005, 272.3649999999999, 2.675, 0.285, 1234.5675, 8.345, 100.125, 45317.835, 0.145, 1.0049999999999];
+  const ps = [2, 3, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2, 2];
+  const tv = "76521.02 43661.897 80091.77 46797.61 1.01 272.37 2.68 0.29 1234.568 8.35 100.13 45317.84 0.15 1.01";
+  it("core round", () => {
+    expect(vals.map((x, i) => String(round(x, ps[i]))).join(" ")).toBe(tv);
+  });
+  for (const version of [5, 6]) {
+    it(`v${version} script, as logged`, async () => {
+      const { Session } = await import("../../runtime/v1/session");
+      const s = new Session();
+      s.setChart({ timeframe: "D", symbol: "BINANCE:BTCUSDT", timezone: "Etc/UTC" } as any);
+      const c = s.compile(`//@version=${version}
+indicator("r", overlay = true)
+one = close / close
+vals = array.from(${vals.join(", ")})
+ps = array.from(${ps.join(", ")})
+if barstate.islast
+    s = ""
+    for i = 0 to array.size(vals) - 1
+        s += str.tostring(math.round(array.get(vals, i) * one, array.get(ps, i)), "#.##########") + " "
+    log.info(s)
+plot(close)
+`);
+      expect(c.errors).toEqual([]);
+      const r = s.runHistory([0, 1, 2].map(i => ({ time: Date.UTC(2026, 0, 1 + i), open: 1, high: 2, low: 0.5, close: 1.5, volume: 1 })));
+      expect(r.logs.map((l: any) => l.message.trim())).toEqual([tv]);
+    });
+  }
+});

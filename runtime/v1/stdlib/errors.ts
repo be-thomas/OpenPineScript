@@ -31,6 +31,18 @@ export class PineRuntimeError extends Error {
 
 export const runtime = {
     error: (ctx: Context, message: any): never => {
+        // An imported library's own top-level code is its demo: TradingView shows
+        // none of its plots or drawings in the importing script, and a guard there
+        // that fires does not stop it either (jason5480/tts_convention/7's demo
+        // handshake check fired in the engine; both TradingView captures that
+        // import it ran). Only the library's exported functions run for real.
+        if (ctx?.inLibraryTopLevel?.()) return undefined as never;
+        // The script's own state evaluated in a requested context (Context.runInContext, `ctx.main` set) does not
+        // raise a script-scope runtime.error: `if timeframe.in_seconds() > 86400` / `runtime.error(...)` at the top
+        // with request.security(tickerid, "W", f()) and f reading a `var` runs clean on TradingView, while the
+        // same guard INSIDE f stops the script (RE10142), v5 and v6 (probes _probes/r3a-2026-12 batch2 i-secerrvar,
+        // j-secerrfn).
+        if (ctx?.main && ctx.atScriptScope()) return undefined as never;
         const text = val(message);
         throw new PineRuntimeError(
             text === null || text === undefined ? "" : String(text),

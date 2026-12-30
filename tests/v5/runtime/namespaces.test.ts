@@ -82,7 +82,9 @@ describe("str — the rest of the namespace", () => {
   });
 
   it("format honours a per-placeholder number format", () => {
-    expect(str.format("{0, number, #.##}", 1.234)).toBe("1.23");
+    // The space after the comma is part of the pattern: a literal prefix (TradingView drawings-triage r1: " 89.13%").
+    expect(str.format("{0, number, #.##}", 1.234)).toBe(" 1.23");
+    expect(str.format("{0,number,#.##}", 1.234)).toBe("1.23");
   });
 
   it("format leaves an out-of-range placeholder alone rather than printing undefined", () => {

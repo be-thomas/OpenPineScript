@@ -5,7 +5,8 @@
  *    rsi 1.6169e-10; on the next bar avgGain 9.717e-11 and TradingView plotted 0, for 31 bars, where the
  *    formula gives ~1e-10).
  * 2. plotcandle with an na body colour but a wick/border colour still draws the candle, and its OHLC is in
- *    TradingView's data (n128: maincol = na on 172 bars, wickcolor = bordercolor = a colour).
+ *    TradingView's data (n128: maincol = na on 172 bars, wickcolor = bordercolor = a colour). With no colour at
+ *    all the OHLC is still in the data (probe _probes/r4e7-2026-12/pc1, see plotcandle_na_colour_tv.test.ts).
  */
 import { describe, it, expect } from "vitest";
 import { Session } from "../../runtime/v1/session";
@@ -84,9 +85,9 @@ plotcandle(open, high, low, close, "C", body${wick})
     expect(d.map((p: any) => p?.close)).toEqual([10, 11, 12, 13]);
     expect(d[1].color).toBe("#00000000");
   });
-  it("is a gap when nothing would be drawn", () => {
+  it("keeps the OHLC, transparent, when nothing would be drawn", () => {
     const d = run("");
-    expect(d[1]).toBeNull();
-    expect(d[0]?.close).toBe(10);
+    expect(d.map((p: any) => p?.close)).toEqual([10, 11, 12, 13]);
+    expect(d[1].color).toBe("#00000000");
   });
 });

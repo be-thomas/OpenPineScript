@@ -150,10 +150,14 @@ export const syminfo = {
         ctx.symbolRoot || splitTickerId(String(ctx.symbol)).ticker,
 
     /**
-     * The dataset's session setting — "regular" or "extended".
+     * The dataset's session setting — "regular" or "extended" — not the trading hours.
+     *
+     * The host's `session` chart setting is a session SPEC ("24x7", "0930-1600"); only "extended" carries
+     * over. TradingView (probes _probes/r3a-2026-12/x2, v1-v6, BINANCE:BTCUSDT 1h): "regular" on the chart,
+     * "extended" inside request.security of ticker.new(syminfo.prefix, syminfo.ticker, session.extended).
      * @getter
      */
-    session: (ctx: Context): string => ctx.sessionSpec,
+    session: (ctx: Context): string => ctx.sessionType ?? (ctx.sessionSpec === "extended" ? "extended" : "regular"),
 
     /**
      * The exchange time zone, in IANA format.

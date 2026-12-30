@@ -1689,7 +1689,7 @@ export class PineV6Parser extends antlr.Parser {
                 this.state = 367;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
-                if ((((_la) & ~0x1F) === 0 && ((1 << _la) & 1073497952) !== 0) || ((((_la - 37)) & ~0x1F) === 0 && ((1 << (_la - 37)) & 2820146693) !== 0) || ((((_la - 69)) & ~0x1F) === 0 && ((1 << (_la - 69)) & 15) !== 0)) {
+                if ((((_la) & ~0x1F) === 0 && ((1 << _la) & 1073498080) !== 0) || ((((_la - 37)) & ~0x1F) === 0 && ((1 << (_la - 37)) & 2820146693) !== 0) || ((((_la - 69)) & ~0x1F) === 0 && ((1 << (_la - 69)) & 15) !== 0)) {
                     {
                     this.state = 366;
                     this.fun_actual_args();
@@ -1740,7 +1740,7 @@ export class PineV6Parser extends antlr.Parser {
             this.state = 378;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
-            if ((((_la) & ~0x1F) === 0 && ((1 << _la) & 1073497952) !== 0) || ((((_la - 37)) & ~0x1F) === 0 && ((1 << (_la - 37)) & 2820146693) !== 0) || ((((_la - 69)) & ~0x1F) === 0 && ((1 << (_la - 69)) & 15) !== 0)) {
+            if ((((_la) & ~0x1F) === 0 && ((1 << _la) & 1073498080) !== 0) || ((((_la - 37)) & ~0x1F) === 0 && ((1 << (_la - 37)) & 2820146693) !== 0) || ((((_la - 69)) & ~0x1F) === 0 && ((1 << (_la - 69)) & 15) !== 0)) {
                 {
                 this.state = 377;
                 this.fun_actual_args();
@@ -2135,7 +2135,7 @@ export class PineV6Parser extends antlr.Parser {
         let localContext = new Arith_exprContext(this.context, this.state);
         this.enterRule(localContext, 68, PineV6Parser.RULE_arith_expr);
         try {
-            this.state = 462;
+            this.state = 463;
             this.errorHandler.sync(this);
             switch (this.interpreter.adaptivePredict(this.tokenStream, 53, this.context) ) {
             case 1:
@@ -2173,6 +2173,13 @@ export class PineV6Parser extends antlr.Parser {
                 this.switch_expr();
                 }
                 break;
+            case 6:
+                this.enterOuterAlt(localContext, 6);
+                {
+                this.state = 462;
+                this.while_expr();
+                }
+                break;
             }
         }
         catch (re) {
@@ -2195,7 +2202,7 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 464;
+            this.state = 465;
             _la = this.tokenStream.LA(1);
             if(!(_la === 16 || _la === 17)) {
             this.errorHandler.recoverInline(this);
@@ -2226,7 +2233,7 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 466;
+            this.state = 467;
             _la = this.tokenStream.LA(1);
             if(!((((_la) & ~0x1F) === 0 && ((1 << _la) & 1835008) !== 0))) {
             this.errorHandler.recoverInline(this);
@@ -2257,7 +2264,7 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 468;
+            this.state = 469;
             _la = this.tokenStream.LA(1);
             if(!((((_la) & ~0x1F) === 0 && ((1 << _la) & 1071644672) !== 0))) {
             this.errorHandler.recoverInline(this);
@@ -2266,14 +2273,14 @@ export class PineV6Parser extends antlr.Parser {
                 this.errorHandler.reportMatch(this);
                 this.consume();
             }
-            this.state = 471;
+            this.state = 472;
             this.errorHandler.sync(this);
             switch (this.interpreter.adaptivePredict(this.tokenStream, 54, this.context) ) {
             case 1:
                 {
-                this.state = 469;
-                this.match(PineV6Parser.LSQBR);
                 this.state = 470;
+                this.match(PineV6Parser.LSQBR);
+                this.state = 471;
                 this.match(PineV6Parser.RSQBR);
                 }
                 break;
@@ -2300,7 +2307,7 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 473;
+            this.state = 474;
             _la = this.tokenStream.LA(1);
             if(!(((((_la - 30)) & ~0x1F) === 0 && ((1 << (_la - 30)) & 31) !== 0))) {
             this.errorHandler.recoverInline(this);
@@ -2330,14 +2337,14 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 475;
+            this.state = 476;
             this.id();
-            this.state = 478;
+            this.state = 479;
             this.errorHandler.sync(this);
             switch (this.tokenStream.LA(1)) {
             case PineV6Parser.ASSIGN:
                 {
-                this.state = 476;
+                this.state = 477;
                 this.match(PineV6Parser.ASSIGN);
                 }
                 break;
@@ -2347,14 +2354,14 @@ export class PineV6Parser extends antlr.Parser {
             case PineV6Parser.DIV_ASSIGN:
             case PineV6Parser.MOD_ASSIGN:
                 {
-                this.state = 477;
+                this.state = 478;
                 this.compound_assign_op();
                 }
                 break;
             default:
                 throw new antlr.NoViableAltException(this);
             }
-            this.state = 480;
+            this.state = 481;
             this.arith_expr();
             }
         }
@@ -2378,45 +2385,45 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 482;
-            this.match(PineV6Parser.IF_COND);
             this.state = 483;
-            this.ternary_expr();
+            this.match(PineV6Parser.IF_COND);
             this.state = 484;
+            this.ternary_expr();
+            this.state = 485;
             this.stmts_block();
-            this.state = 496;
+            this.state = 497;
             this.errorHandler.sync(this);
             switch (this.interpreter.adaptivePredict(this.tokenStream, 58, this.context) ) {
             case 1:
                 {
-                this.state = 488;
+                this.state = 489;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
                 while (_la === 3) {
                     {
                     {
-                    this.state = 485;
+                    this.state = 486;
                     this.match(PineV6Parser.LEND);
                     }
                     }
-                    this.state = 490;
+                    this.state = 491;
                     this.errorHandler.sync(this);
                     _la = this.tokenStream.LA(1);
                 }
-                this.state = 491;
+                this.state = 492;
                 this.match(PineV6Parser.IF_COND_ELSE);
-                this.state = 494;
+                this.state = 495;
                 this.errorHandler.sync(this);
                 switch (this.tokenStream.LA(1)) {
                 case PineV6Parser.IF_COND:
                     {
-                    this.state = 492;
+                    this.state = 493;
                     this.if_expr();
                     }
                     break;
                 case PineV6Parser.BEGIN:
                     {
-                    this.state = 493;
+                    this.state = 494;
                     this.stmts_block();
                     }
                     break;
@@ -2445,11 +2452,12 @@ export class PineV6Parser extends antlr.Parser {
         let localContext = new Pos_argContext(this.context, this.state);
         this.enterRule(localContext, 82, PineV6Parser.RULE_pos_arg);
         try {
-            this.state = 500;
+            this.state = 501;
             this.errorHandler.sync(this);
             switch (this.tokenStream.LA(1)) {
             case PineV6Parser.MLSTRING_DQ:
             case PineV6Parser.MLSTRING_SQ:
+            case PineV6Parser.WHILE:
             case PineV6Parser.SWITCH:
             case PineV6Parser.TYPE:
             case PineV6Parser.METHOD:
@@ -2480,14 +2488,14 @@ export class PineV6Parser extends antlr.Parser {
             case PineV6Parser.ID:
                 this.enterOuterAlt(localContext, 1);
                 {
-                this.state = 498;
+                this.state = 499;
                 this.arith_expr();
                 }
                 break;
             case PineV6Parser.LSQBR:
                 this.enterOuterAlt(localContext, 2);
                 {
-                this.state = 499;
+                this.state = 500;
                 this.arith_exprs();
                 }
                 break;
@@ -2515,23 +2523,23 @@ export class PineV6Parser extends antlr.Parser {
             let alternative: number;
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 502;
+            this.state = 503;
             this.pos_arg();
-            this.state = 507;
+            this.state = 508;
             this.errorHandler.sync(this);
             alternative = this.interpreter.adaptivePredict(this.tokenStream, 60, this.context);
             while (alternative !== 2 && alternative !== antlr.ATN.INVALID_ALT_NUMBER) {
                 if (alternative === 1) {
                     {
                     {
-                    this.state = 503;
-                    this.match(PineV6Parser.COMMA);
                     this.state = 504;
+                    this.match(PineV6Parser.COMMA);
+                    this.state = 505;
                     this.pos_arg();
                     }
                     }
                 }
-                this.state = 509;
+                this.state = 510;
                 this.errorHandler.sync(this);
                 alternative = this.interpreter.adaptivePredict(this.tokenStream, 60, this.context);
             }
@@ -2557,12 +2565,12 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 514;
+            this.state = 515;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             while ((((_la) & ~0x1F) === 0 && ((1 << _la) & 1073709048) !== 0) || ((((_la - 37)) & ~0x1F) === 0 && ((1 << (_la - 37)) & 2820146789) !== 0) || ((((_la - 69)) & ~0x1F) === 0 && ((1 << (_la - 69)) & 15) !== 0)) {
                 {
-                this.state = 512;
+                this.state = 513;
                 this.errorHandler.sync(this);
                 switch (this.tokenStream.LA(1)) {
                 case PineV6Parser.ONCE:
@@ -2606,13 +2614,13 @@ export class PineV6Parser extends antlr.Parser {
                 case PineV6Parser.COLOR_LITERAL:
                 case PineV6Parser.ID:
                     {
-                    this.state = 510;
+                    this.state = 511;
                     this.stmt();
                     }
                     break;
                 case PineV6Parser.LEND:
                     {
-                    this.state = 511;
+                    this.state = 512;
                     this.match(PineV6Parser.LEND);
                     }
                     break;
@@ -2620,11 +2628,11 @@ export class PineV6Parser extends antlr.Parser {
                     throw new antlr.NoViableAltException(this);
                 }
                 }
-                this.state = 516;
+                this.state = 517;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
             }
-            this.state = 517;
+            this.state = 518;
             this.match(PineV6Parser.EOF);
             }
         }
@@ -2648,21 +2656,21 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 519;
+            this.state = 520;
             this.global_stmt_content();
-            this.state = 524;
+            this.state = 525;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             while (_la === 63) {
                 {
                 {
-                this.state = 520;
-                this.match(PineV6Parser.COMMA);
                 this.state = 521;
+                this.match(PineV6Parser.COMMA);
+                this.state = 522;
                 this.global_stmt_content();
                 }
                 }
-                this.state = 526;
+                this.state = 527;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
             }
@@ -2685,20 +2693,20 @@ export class PineV6Parser extends antlr.Parser {
         let localContext = new Fun_def_stmtContext(this.context, this.state);
         this.enterRule(localContext, 90, PineV6Parser.RULE_fun_def_stmt);
         try {
-            this.state = 529;
+            this.state = 530;
             this.errorHandler.sync(this);
             switch (this.interpreter.adaptivePredict(this.tokenStream, 64, this.context) ) {
             case 1:
                 this.enterOuterAlt(localContext, 1);
                 {
-                this.state = 527;
+                this.state = 528;
                 this.fun_def_singleline();
                 }
                 break;
             case 2:
                 this.enterOuterAlt(localContext, 2);
                 {
-                this.state = 528;
+                this.state = 529;
                 this.fun_def_multiline();
                 }
                 break;
@@ -2723,13 +2731,13 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 531;
-            this.id();
             this.state = 532;
-            this.fun_head();
+            this.id();
             this.state = 533;
-            this.match(PineV6Parser.ARROW);
+            this.fun_head();
             this.state = 534;
+            this.match(PineV6Parser.ARROW);
+            this.state = 535;
             this.fun_body_singleline();
             }
         }
@@ -2752,13 +2760,13 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 536;
-            this.id();
             this.state = 537;
-            this.fun_head();
+            this.id();
             this.state = 538;
-            this.match(PineV6Parser.ARROW);
+            this.fun_head();
             this.state = 539;
+            this.match(PineV6Parser.ARROW);
+            this.state = 540;
             this.fun_body_multiline();
             }
         }
@@ -2781,7 +2789,7 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 541;
+            this.state = 542;
             this.local_stmt_singleline();
             }
         }
@@ -2805,21 +2813,21 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 543;
+            this.state = 544;
             this.local_stmt_content();
-            this.state = 548;
+            this.state = 549;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             while (_la === 63) {
                 {
                 {
-                this.state = 544;
-                this.match(PineV6Parser.COMMA);
                 this.state = 545;
+                this.match(PineV6Parser.COMMA);
+                this.state = 546;
                 this.local_stmt_content();
                 }
                 }
-                this.state = 550;
+                this.state = 551;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
             }
@@ -2844,7 +2852,7 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 551;
+            this.state = 552;
             this.match(PineV6Parser.BREAK);
             }
         }
@@ -2867,7 +2875,7 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 553;
+            this.state = 554;
             this.match(PineV6Parser.CONTINUE);
             }
         }
@@ -2890,7 +2898,7 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 555;
+            this.state = 556;
             this.local_stmts_multiline();
             }
         }
@@ -2913,11 +2921,11 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 557;
-            this.match(PineV6Parser.BEGIN);
             this.state = 558;
-            this.local_stmts_list();
+            this.match(PineV6Parser.BEGIN);
             this.state = 559;
+            this.local_stmts_list();
+            this.state = 560;
             this.match(PineV6Parser.END);
             }
         }
@@ -2941,12 +2949,12 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 563;
+            this.state = 564;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             do {
                 {
-                this.state = 563;
+                this.state = 564;
                 this.errorHandler.sync(this);
                 switch (this.tokenStream.LA(1)) {
                 case PineV6Parser.ONCE:
@@ -2987,13 +2995,13 @@ export class PineV6Parser extends antlr.Parser {
                 case PineV6Parser.COLOR_LITERAL:
                 case PineV6Parser.ID:
                     {
-                    this.state = 561;
+                    this.state = 562;
                     this.local_stmt_multiline();
                     }
                     break;
                 case PineV6Parser.LEND:
                     {
-                    this.state = 562;
+                    this.state = 563;
                     this.match(PineV6Parser.LEND);
                     }
                     break;
@@ -3001,7 +3009,7 @@ export class PineV6Parser extends antlr.Parser {
                     throw new antlr.NoViableAltException(this);
                 }
                 }
-                this.state = 565;
+                this.state = 566;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
             } while ((((_la) & ~0x1F) === 0 && ((1 << _la) & 1073694712) !== 0) || ((((_la - 37)) & ~0x1F) === 0 && ((1 << (_la - 37)) & 2820146789) !== 0) || ((((_la - 69)) & ~0x1F) === 0 && ((1 << (_la - 69)) & 15) !== 0));
@@ -3027,21 +3035,21 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 567;
+            this.state = 568;
             this.local_stmt_content();
-            this.state = 572;
+            this.state = 573;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             while (_la === 63) {
                 {
                 {
-                this.state = 568;
-                this.match(PineV6Parser.COMMA);
                 this.state = 569;
+                this.match(PineV6Parser.COMMA);
+                this.state = 570;
                 this.local_stmt_content();
                 }
                 }
-                this.state = 574;
+                this.state = 575;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
             }
@@ -3067,27 +3075,27 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 575;
-            this.match(PineV6Parser.LSQBR);
             this.state = 576;
+            this.match(PineV6Parser.LSQBR);
+            this.state = 577;
             this.id();
-            this.state = 581;
+            this.state = 582;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             while (_la === 63) {
                 {
                 {
-                this.state = 577;
-                this.match(PineV6Parser.COMMA);
                 this.state = 578;
+                this.match(PineV6Parser.COMMA);
+                this.state = 579;
                 this.id();
                 }
                 }
-                this.state = 583;
+                this.state = 584;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
             }
-            this.state = 584;
+            this.state = 585;
             this.match(PineV6Parser.RSQBR);
             }
         }
@@ -3111,27 +3119,27 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 586;
-            this.match(PineV6Parser.LSQBR);
             this.state = 587;
+            this.match(PineV6Parser.LSQBR);
+            this.state = 588;
             this.arith_expr();
-            this.state = 592;
+            this.state = 593;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             while (_la === 63) {
                 {
                 {
-                this.state = 588;
-                this.match(PineV6Parser.COMMA);
                 this.state = 589;
+                this.match(PineV6Parser.COMMA);
+                this.state = 590;
                 this.arith_expr();
                 }
                 }
-                this.state = 594;
+                this.state = 595;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
             }
-            this.state = 595;
+            this.state = 596;
             this.match(PineV6Parser.RSQBR);
             }
         }
@@ -3155,27 +3163,27 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 597;
-            this.match(PineV6Parser.FOR_STMT);
             this.state = 598;
-            this.var_def();
+            this.match(PineV6Parser.FOR_STMT);
             this.state = 599;
-            this.match(PineV6Parser.FOR_STMT_TO);
+            this.var_def();
             this.state = 600;
+            this.match(PineV6Parser.FOR_STMT_TO);
+            this.state = 601;
             this.ternary_expr();
-            this.state = 603;
+            this.state = 604;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             if (_la === 41) {
                 {
-                this.state = 601;
-                this.match(PineV6Parser.FOR_STMT_BY);
                 this.state = 602;
+                this.match(PineV6Parser.FOR_STMT_BY);
+                this.state = 603;
                 this.ternary_expr();
                 }
             }
 
-            this.state = 605;
+            this.state = 606;
             this.stmts_block();
             }
         }
@@ -3198,7 +3206,7 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 607;
+            this.state = 608;
             this.fun_body_multiline();
             }
         }
@@ -3222,20 +3230,20 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 609;
+            this.state = 610;
             this.or_expr();
-            this.state = 615;
+            this.state = 616;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             if (_la === 48) {
                 {
-                this.state = 610;
-                this.match(PineV6Parser.COND);
                 this.state = 611;
-                this.ternary_expr();
+                this.match(PineV6Parser.COND);
                 this.state = 612;
-                this.match(PineV6Parser.COND_ELSE);
+                this.ternary_expr();
                 this.state = 613;
+                this.match(PineV6Parser.COND_ELSE);
+                this.state = 614;
                 this.ternary_expr();
                 }
             }
@@ -3262,21 +3270,21 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 617;
+            this.state = 618;
             this.and_expr();
-            this.state = 622;
+            this.state = 623;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             while (_la === 44) {
                 {
                 {
-                this.state = 618;
-                this.match(PineV6Parser.OR);
                 this.state = 619;
+                this.match(PineV6Parser.OR);
+                this.state = 620;
                 this.and_expr();
                 }
                 }
-                this.state = 624;
+                this.state = 625;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
             }
@@ -3302,21 +3310,21 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 625;
+            this.state = 626;
             this.eq_expr();
-            this.state = 630;
+            this.state = 631;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             while (_la === 45) {
                 {
                 {
-                this.state = 626;
-                this.match(PineV6Parser.AND);
                 this.state = 627;
+                this.match(PineV6Parser.AND);
+                this.state = 628;
                 this.eq_expr();
                 }
                 }
-                this.state = 632;
+                this.state = 633;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
             }
@@ -3342,15 +3350,15 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 633;
+            this.state = 634;
             this.cmp_expr();
-            this.state = 638;
+            this.state = 639;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             while (_la === 50 || _la === 51) {
                 {
                 {
-                this.state = 634;
+                this.state = 635;
                 _la = this.tokenStream.LA(1);
                 if(!(_la === 50 || _la === 51)) {
                 this.errorHandler.recoverInline(this);
@@ -3359,11 +3367,11 @@ export class PineV6Parser extends antlr.Parser {
                     this.errorHandler.reportMatch(this);
                     this.consume();
                 }
-                this.state = 635;
+                this.state = 636;
                 this.cmp_expr();
                 }
                 }
-                this.state = 640;
+                this.state = 641;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
             }
@@ -3389,15 +3397,15 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 641;
+            this.state = 642;
             this.add_expr();
-            this.state = 646;
+            this.state = 647;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             while (((((_la - 52)) & ~0x1F) === 0 && ((1 << (_la - 52)) & 15) !== 0)) {
                 {
                 {
-                this.state = 642;
+                this.state = 643;
                 _la = this.tokenStream.LA(1);
                 if(!(((((_la - 52)) & ~0x1F) === 0 && ((1 << (_la - 52)) & 15) !== 0))) {
                 this.errorHandler.recoverInline(this);
@@ -3406,11 +3414,11 @@ export class PineV6Parser extends antlr.Parser {
                     this.errorHandler.reportMatch(this);
                     this.consume();
                 }
-                this.state = 643;
+                this.state = 644;
                 this.add_expr();
                 }
                 }
-                this.state = 648;
+                this.state = 649;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
             }
@@ -3437,16 +3445,16 @@ export class PineV6Parser extends antlr.Parser {
             let alternative: number;
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 649;
+            this.state = 650;
             this.mult_expr();
-            this.state = 654;
+            this.state = 655;
             this.errorHandler.sync(this);
             alternative = this.interpreter.adaptivePredict(this.tokenStream, 77, this.context);
             while (alternative !== 2 && alternative !== antlr.ATN.INVALID_ALT_NUMBER) {
                 if (alternative === 1) {
                     {
                     {
-                    this.state = 650;
+                    this.state = 651;
                     _la = this.tokenStream.LA(1);
                     if(!(_la === 56 || _la === 57)) {
                     this.errorHandler.recoverInline(this);
@@ -3455,12 +3463,12 @@ export class PineV6Parser extends antlr.Parser {
                         this.errorHandler.reportMatch(this);
                         this.consume();
                     }
-                    this.state = 651;
+                    this.state = 652;
                     this.mult_expr();
                     }
                     }
                 }
-                this.state = 656;
+                this.state = 657;
                 this.errorHandler.sync(this);
                 alternative = this.interpreter.adaptivePredict(this.tokenStream, 77, this.context);
             }
@@ -3486,15 +3494,15 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 657;
+            this.state = 658;
             this.unary_expr();
-            this.state = 662;
+            this.state = 663;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             while (((((_la - 58)) & ~0x1F) === 0 && ((1 << (_la - 58)) & 7) !== 0)) {
                 {
                 {
-                this.state = 658;
+                this.state = 659;
                 _la = this.tokenStream.LA(1);
                 if(!(((((_la - 58)) & ~0x1F) === 0 && ((1 << (_la - 58)) & 7) !== 0))) {
                 this.errorHandler.recoverInline(this);
@@ -3503,11 +3511,11 @@ export class PineV6Parser extends antlr.Parser {
                     this.errorHandler.reportMatch(this);
                     this.consume();
                 }
-                this.state = 659;
+                this.state = 660;
                 this.unary_expr();
                 }
                 }
-                this.state = 664;
+                this.state = 665;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
             }
@@ -3530,7 +3538,7 @@ export class PineV6Parser extends antlr.Parser {
         let localContext = new Unary_exprContext(this.context, this.state);
         this.enterRule(localContext, 134, PineV6Parser.RULE_unary_expr);
         try {
-            this.state = 672;
+            this.state = 673;
             this.errorHandler.sync(this);
             switch (this.tokenStream.LA(1)) {
             case PineV6Parser.MLSTRING_DQ:
@@ -3559,34 +3567,34 @@ export class PineV6Parser extends antlr.Parser {
             case PineV6Parser.ID:
                 this.enterOuterAlt(localContext, 1);
                 {
-                this.state = 665;
+                this.state = 666;
                 this.sqbr_expr();
                 }
                 break;
             case PineV6Parser.NOT:
                 this.enterOuterAlt(localContext, 2);
                 {
-                this.state = 666;
-                this.match(PineV6Parser.NOT);
                 this.state = 667;
+                this.match(PineV6Parser.NOT);
+                this.state = 668;
                 this.sqbr_expr();
                 }
                 break;
             case PineV6Parser.PLUS:
                 this.enterOuterAlt(localContext, 3);
                 {
-                this.state = 668;
-                this.match(PineV6Parser.PLUS);
                 this.state = 669;
+                this.match(PineV6Parser.PLUS);
+                this.state = 670;
                 this.sqbr_expr();
                 }
                 break;
             case PineV6Parser.MINUS:
                 this.enterOuterAlt(localContext, 4);
                 {
-                this.state = 670;
-                this.match(PineV6Parser.MINUS);
                 this.state = 671;
+                this.match(PineV6Parser.MINUS);
+                this.state = 672;
                 this.sqbr_expr();
                 }
                 break;
@@ -3613,18 +3621,18 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 674;
+            this.state = 675;
             this.atom();
-            this.state = 679;
+            this.state = 680;
             this.errorHandler.sync(this);
             switch (this.interpreter.adaptivePredict(this.tokenStream, 80, this.context) ) {
             case 1:
                 {
-                this.state = 675;
-                this.match(PineV6Parser.LSQBR);
                 this.state = 676;
-                this.arith_expr();
+                this.match(PineV6Parser.LSQBR);
                 this.state = 677;
+                this.arith_expr();
+                this.state = 678;
                 this.match(PineV6Parser.RSQBR);
                 }
                 break;
@@ -3649,29 +3657,29 @@ export class PineV6Parser extends antlr.Parser {
         this.enterRule(localContext, 138, PineV6Parser.RULE_fun_actual_args);
         let _la: number;
         try {
-            this.state = 687;
+            this.state = 688;
             this.errorHandler.sync(this);
             switch (this.interpreter.adaptivePredict(this.tokenStream, 82, this.context) ) {
             case 1:
                 this.enterOuterAlt(localContext, 1);
                 {
-                this.state = 681;
+                this.state = 682;
                 this.kw_args();
                 }
                 break;
             case 2:
                 this.enterOuterAlt(localContext, 2);
                 {
-                this.state = 682;
+                this.state = 683;
                 this.pos_args();
-                this.state = 685;
+                this.state = 686;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
                 if (_la === 63) {
                     {
-                    this.state = 683;
-                    this.match(PineV6Parser.COMMA);
                     this.state = 684;
+                    this.match(PineV6Parser.COMMA);
+                    this.state = 685;
                     this.kw_args();
                     }
                 }
@@ -3700,21 +3708,21 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 689;
+            this.state = 690;
             this.kw_arg();
-            this.state = 694;
+            this.state = 695;
             this.errorHandler.sync(this);
             _la = this.tokenStream.LA(1);
             while (_la === 63) {
                 {
                 {
-                this.state = 690;
-                this.match(PineV6Parser.COMMA);
                 this.state = 691;
+                this.match(PineV6Parser.COMMA);
+                this.state = 692;
                 this.kw_arg();
                 }
                 }
-                this.state = 696;
+                this.state = 697;
                 this.errorHandler.sync(this);
                 _la = this.tokenStream.LA(1);
             }
@@ -3739,15 +3747,16 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 697;
-            this.id();
             this.state = 698;
+            this.id();
+            this.state = 699;
             this.match(PineV6Parser.DEFINE);
-            this.state = 701;
+            this.state = 702;
             this.errorHandler.sync(this);
             switch (this.tokenStream.LA(1)) {
             case PineV6Parser.MLSTRING_DQ:
             case PineV6Parser.MLSTRING_SQ:
+            case PineV6Parser.WHILE:
             case PineV6Parser.SWITCH:
             case PineV6Parser.TYPE:
             case PineV6Parser.METHOD:
@@ -3777,13 +3786,13 @@ export class PineV6Parser extends antlr.Parser {
             case PineV6Parser.COLOR_LITERAL:
             case PineV6Parser.ID:
                 {
-                this.state = 699;
+                this.state = 700;
                 this.arith_expr();
                 }
                 break;
             case PineV6Parser.LSQBR:
                 {
-                this.state = 700;
+                this.state = 701;
                 this.arith_exprs();
                 }
                 break;
@@ -3809,14 +3818,14 @@ export class PineV6Parser extends antlr.Parser {
         let localContext = new LiteralContext(this.context, this.state);
         this.enterRule(localContext, 144, PineV6Parser.RULE_literal);
         try {
-            this.state = 705;
+            this.state = 706;
             this.errorHandler.sync(this);
             switch (this.tokenStream.LA(1)) {
             case PineV6Parser.INT_LITERAL:
             case PineV6Parser.FLOAT_LITERAL:
                 this.enterOuterAlt(localContext, 1);
                 {
-                this.state = 703;
+                this.state = 704;
                 this.num_literal();
                 }
                 break;
@@ -3827,7 +3836,7 @@ export class PineV6Parser extends antlr.Parser {
             case PineV6Parser.COLOR_LITERAL:
                 this.enterOuterAlt(localContext, 2);
                 {
-                this.state = 704;
+                this.state = 705;
                 this.other_literal();
                 }
                 break;
@@ -3855,7 +3864,7 @@ export class PineV6Parser extends antlr.Parser {
         try {
             this.enterOuterAlt(localContext, 1);
             {
-            this.state = 707;
+            this.state = 708;
             _la = this.tokenStream.LA(1);
             if(!(_la === 68 || _la === 69)) {
             this.errorHandler.recoverInline(this);
@@ -3881,7 +3890,7 @@ export class PineV6Parser extends antlr.Parser {
     }
 
     public static readonly _serializedATN: number[] = [
-        4,1,76,710,2,0,7,0,2,1,7,1,2,2,7,2,2,3,7,3,2,4,7,4,2,5,7,5,2,6,7,
+        4,1,76,711,2,0,7,0,2,1,7,1,2,2,7,2,2,3,7,3,2,4,7,4,2,5,7,5,2,6,7,
         6,2,7,7,7,2,8,7,8,2,9,7,9,2,10,7,10,2,11,7,11,2,12,7,12,2,13,7,13,
         2,14,7,14,2,15,7,15,2,16,7,16,2,17,7,17,2,18,7,18,2,19,7,19,2,20,
         7,20,2,21,7,21,2,22,7,22,2,23,7,23,2,24,7,24,2,25,7,25,2,26,7,26,
@@ -3919,35 +3928,35 @@ export class PineV6Parser extends antlr.Parser {
         3,30,426,8,30,1,30,1,30,1,31,3,31,431,8,31,1,31,3,31,434,8,31,1,
         31,3,31,437,8,31,1,31,1,31,1,31,1,31,1,32,3,32,444,8,32,1,32,3,32,
         447,8,32,1,32,3,32,450,8,32,1,32,1,32,1,32,1,32,1,33,1,33,1,34,1,
-        34,1,34,1,34,1,34,3,34,463,8,34,1,35,1,35,1,36,1,36,1,37,1,37,1,
-        37,3,37,472,8,37,1,38,1,38,1,39,1,39,1,39,3,39,479,8,39,1,39,1,39,
-        1,40,1,40,1,40,1,40,5,40,487,8,40,10,40,12,40,490,9,40,1,40,1,40,
-        1,40,3,40,495,8,40,3,40,497,8,40,1,41,1,41,3,41,501,8,41,1,42,1,
-        42,1,42,5,42,506,8,42,10,42,12,42,509,9,42,1,43,1,43,5,43,513,8,
-        43,10,43,12,43,516,9,43,1,43,1,43,1,44,1,44,1,44,5,44,523,8,44,10,
-        44,12,44,526,9,44,1,45,1,45,3,45,530,8,45,1,46,1,46,1,46,1,46,1,
-        46,1,47,1,47,1,47,1,47,1,47,1,48,1,48,1,49,1,49,1,49,5,49,547,8,
-        49,10,49,12,49,550,9,49,1,50,1,50,1,51,1,51,1,52,1,52,1,53,1,53,
-        1,53,1,53,1,54,1,54,4,54,564,8,54,11,54,12,54,565,1,55,1,55,1,55,
-        5,55,571,8,55,10,55,12,55,574,9,55,1,56,1,56,1,56,1,56,5,56,580,
-        8,56,10,56,12,56,583,9,56,1,56,1,56,1,57,1,57,1,57,1,57,5,57,591,
-        8,57,10,57,12,57,594,9,57,1,57,1,57,1,58,1,58,1,58,1,58,1,58,1,58,
-        3,58,604,8,58,1,58,1,58,1,59,1,59,1,60,1,60,1,60,1,60,1,60,1,60,
-        3,60,616,8,60,1,61,1,61,1,61,5,61,621,8,61,10,61,12,61,624,9,61,
-        1,62,1,62,1,62,5,62,629,8,62,10,62,12,62,632,9,62,1,63,1,63,1,63,
-        5,63,637,8,63,10,63,12,63,640,9,63,1,64,1,64,1,64,5,64,645,8,64,
-        10,64,12,64,648,9,64,1,65,1,65,1,65,5,65,653,8,65,10,65,12,65,656,
-        9,65,1,66,1,66,1,66,5,66,661,8,66,10,66,12,66,664,9,66,1,67,1,67,
-        1,67,1,67,1,67,1,67,1,67,3,67,673,8,67,1,68,1,68,1,68,1,68,1,68,
-        3,68,680,8,68,1,69,1,69,1,69,1,69,3,69,686,8,69,3,69,688,8,69,1,
-        70,1,70,1,70,5,70,693,8,70,10,70,12,70,696,9,70,1,71,1,71,1,71,1,
-        71,3,71,702,8,71,1,72,1,72,3,72,706,8,72,1,73,1,73,1,73,0,0,74,0,
+        34,1,34,1,34,1,34,1,34,3,34,464,8,34,1,35,1,35,1,36,1,36,1,37,1,
+        37,1,37,3,37,473,8,37,1,38,1,38,1,39,1,39,1,39,3,39,480,8,39,1,39,
+        1,39,1,40,1,40,1,40,1,40,5,40,488,8,40,10,40,12,40,491,9,40,1,40,
+        1,40,1,40,3,40,496,8,40,3,40,498,8,40,1,41,1,41,3,41,502,8,41,1,
+        42,1,42,1,42,5,42,507,8,42,10,42,12,42,510,9,42,1,43,1,43,5,43,514,
+        8,43,10,43,12,43,517,9,43,1,43,1,43,1,44,1,44,1,44,5,44,524,8,44,
+        10,44,12,44,527,9,44,1,45,1,45,3,45,531,8,45,1,46,1,46,1,46,1,46,
+        1,46,1,47,1,47,1,47,1,47,1,47,1,48,1,48,1,49,1,49,1,49,5,49,548,
+        8,49,10,49,12,49,551,9,49,1,50,1,50,1,51,1,51,1,52,1,52,1,53,1,53,
+        1,53,1,53,1,54,1,54,4,54,565,8,54,11,54,12,54,566,1,55,1,55,1,55,
+        5,55,572,8,55,10,55,12,55,575,9,55,1,56,1,56,1,56,1,56,5,56,581,
+        8,56,10,56,12,56,584,9,56,1,56,1,56,1,57,1,57,1,57,1,57,5,57,592,
+        8,57,10,57,12,57,595,9,57,1,57,1,57,1,58,1,58,1,58,1,58,1,58,1,58,
+        3,58,605,8,58,1,58,1,58,1,59,1,59,1,60,1,60,1,60,1,60,1,60,1,60,
+        3,60,617,8,60,1,61,1,61,1,61,5,61,622,8,61,10,61,12,61,625,9,61,
+        1,62,1,62,1,62,5,62,630,8,62,10,62,12,62,633,9,62,1,63,1,63,1,63,
+        5,63,638,8,63,10,63,12,63,641,9,63,1,64,1,64,1,64,5,64,646,8,64,
+        10,64,12,64,649,9,64,1,65,1,65,1,65,5,65,654,8,65,10,65,12,65,657,
+        9,65,1,66,1,66,1,66,5,66,662,8,66,10,66,12,66,665,9,66,1,67,1,67,
+        1,67,1,67,1,67,1,67,1,67,3,67,674,8,67,1,68,1,68,1,68,1,68,1,68,
+        3,68,681,8,68,1,69,1,69,1,69,1,69,3,69,687,8,69,3,69,689,8,69,1,
+        70,1,70,1,70,5,70,694,8,70,10,70,12,70,697,9,70,1,71,1,71,1,71,1,
+        71,3,71,703,8,71,1,72,1,72,3,72,707,8,72,1,73,1,73,1,73,0,0,74,0,
         2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,
         48,50,52,54,56,58,60,62,64,66,68,70,72,74,76,78,80,82,84,86,88,90,
         92,94,96,98,100,102,104,106,108,110,112,114,116,118,120,122,124,
         126,128,130,132,134,136,138,140,142,144,146,0,11,3,0,5,6,47,47,70,
         71,4,0,9,10,14,14,18,29,72,72,1,0,16,17,1,0,18,20,1,0,21,29,1,0,
-        30,34,1,0,50,51,1,0,52,55,1,0,56,57,1,0,58,60,1,0,68,69,760,0,148,
+        30,34,1,0,50,51,1,0,52,55,1,0,56,57,1,0,58,60,1,0,68,69,762,0,148,
         1,0,0,0,2,154,1,0,0,0,4,169,1,0,0,0,6,180,1,0,0,0,8,182,1,0,0,0,
         10,198,1,0,0,0,12,206,1,0,0,0,14,210,1,0,0,0,16,216,1,0,0,0,18,226,
         1,0,0,0,20,235,1,0,0,0,22,244,1,0,0,0,24,248,1,0,0,0,26,258,1,0,
@@ -3955,17 +3964,17 @@ export class PineV6Parser extends antlr.Parser {
         36,292,1,0,0,0,38,298,1,0,0,0,40,310,1,0,0,0,42,323,1,0,0,0,44,326,
         1,0,0,0,46,336,1,0,0,0,48,349,1,0,0,0,50,351,1,0,0,0,52,360,1,0,
         0,0,54,372,1,0,0,0,56,405,1,0,0,0,58,414,1,0,0,0,60,416,1,0,0,0,
-        62,430,1,0,0,0,64,443,1,0,0,0,66,455,1,0,0,0,68,462,1,0,0,0,70,464,
-        1,0,0,0,72,466,1,0,0,0,74,468,1,0,0,0,76,473,1,0,0,0,78,475,1,0,
-        0,0,80,482,1,0,0,0,82,500,1,0,0,0,84,502,1,0,0,0,86,514,1,0,0,0,
-        88,519,1,0,0,0,90,529,1,0,0,0,92,531,1,0,0,0,94,536,1,0,0,0,96,541,
-        1,0,0,0,98,543,1,0,0,0,100,551,1,0,0,0,102,553,1,0,0,0,104,555,1,
-        0,0,0,106,557,1,0,0,0,108,563,1,0,0,0,110,567,1,0,0,0,112,575,1,
-        0,0,0,114,586,1,0,0,0,116,597,1,0,0,0,118,607,1,0,0,0,120,609,1,
-        0,0,0,122,617,1,0,0,0,124,625,1,0,0,0,126,633,1,0,0,0,128,641,1,
-        0,0,0,130,649,1,0,0,0,132,657,1,0,0,0,134,672,1,0,0,0,136,674,1,
-        0,0,0,138,687,1,0,0,0,140,689,1,0,0,0,142,697,1,0,0,0,144,705,1,
-        0,0,0,146,707,1,0,0,0,148,150,5,4,0,0,149,151,3,120,60,0,150,149,
+        62,430,1,0,0,0,64,443,1,0,0,0,66,455,1,0,0,0,68,463,1,0,0,0,70,465,
+        1,0,0,0,72,467,1,0,0,0,74,469,1,0,0,0,76,474,1,0,0,0,78,476,1,0,
+        0,0,80,483,1,0,0,0,82,501,1,0,0,0,84,503,1,0,0,0,86,515,1,0,0,0,
+        88,520,1,0,0,0,90,530,1,0,0,0,92,532,1,0,0,0,94,537,1,0,0,0,96,542,
+        1,0,0,0,98,544,1,0,0,0,100,552,1,0,0,0,102,554,1,0,0,0,104,556,1,
+        0,0,0,106,558,1,0,0,0,108,564,1,0,0,0,110,568,1,0,0,0,112,576,1,
+        0,0,0,114,587,1,0,0,0,116,598,1,0,0,0,118,608,1,0,0,0,120,610,1,
+        0,0,0,122,618,1,0,0,0,124,626,1,0,0,0,126,634,1,0,0,0,128,642,1,
+        0,0,0,130,650,1,0,0,0,132,658,1,0,0,0,134,673,1,0,0,0,136,675,1,
+        0,0,0,138,688,1,0,0,0,140,690,1,0,0,0,142,698,1,0,0,0,144,706,1,
+        0,0,0,146,708,1,0,0,0,148,150,5,4,0,0,149,151,3,120,60,0,150,149,
         1,0,0,0,150,151,1,0,0,0,151,152,1,0,0,0,152,153,3,118,59,0,153,1,
         1,0,0,0,154,155,7,0,0,0,155,3,1,0,0,0,156,170,3,62,31,0,157,170,
         3,64,32,0,158,170,3,54,27,0,159,170,3,80,40,0,160,170,3,78,39,0,
@@ -4065,87 +4074,87 @@ export class PineV6Parser extends antlr.Parser {
         446,1,0,0,0,445,447,3,72,36,0,446,445,1,0,0,0,446,447,1,0,0,0,447,
         449,1,0,0,0,448,450,3,20,10,0,449,448,1,0,0,0,449,450,1,0,0,0,450,
         451,1,0,0,0,451,452,3,112,56,0,452,453,5,61,0,0,453,454,3,68,34,
-        0,454,65,1,0,0,0,455,456,7,1,0,0,456,67,1,0,0,0,457,463,3,120,60,
-        0,458,463,3,80,40,0,459,463,3,116,58,0,460,463,3,50,25,0,461,463,
-        3,14,7,0,462,457,1,0,0,0,462,458,1,0,0,0,462,459,1,0,0,0,462,460,
-        1,0,0,0,462,461,1,0,0,0,463,69,1,0,0,0,464,465,7,2,0,0,465,71,1,
-        0,0,0,466,467,7,3,0,0,467,73,1,0,0,0,468,471,7,4,0,0,469,470,5,66,
-        0,0,470,472,5,67,0,0,471,469,1,0,0,0,471,472,1,0,0,0,472,75,1,0,
-        0,0,473,474,7,5,0,0,474,77,1,0,0,0,475,478,3,8,4,0,476,479,5,35,
-        0,0,477,479,3,76,38,0,478,476,1,0,0,0,478,477,1,0,0,0,479,480,1,
-        0,0,0,480,481,3,68,34,0,481,79,1,0,0,0,482,483,5,37,0,0,483,484,
-        3,120,60,0,484,496,3,118,59,0,485,487,5,3,0,0,486,485,1,0,0,0,487,
-        490,1,0,0,0,488,486,1,0,0,0,488,489,1,0,0,0,489,491,1,0,0,0,490,
-        488,1,0,0,0,491,494,5,38,0,0,492,495,3,80,40,0,493,495,3,118,59,
-        0,494,492,1,0,0,0,494,493,1,0,0,0,495,497,1,0,0,0,496,488,1,0,0,
-        0,496,497,1,0,0,0,497,81,1,0,0,0,498,501,3,68,34,0,499,501,3,114,
-        57,0,500,498,1,0,0,0,500,499,1,0,0,0,501,83,1,0,0,0,502,507,3,82,
-        41,0,503,504,5,63,0,0,504,506,3,82,41,0,505,503,1,0,0,0,506,509,
-        1,0,0,0,507,505,1,0,0,0,507,508,1,0,0,0,508,85,1,0,0,0,509,507,1,
-        0,0,0,510,513,3,58,29,0,511,513,5,3,0,0,512,510,1,0,0,0,512,511,
-        1,0,0,0,513,516,1,0,0,0,514,512,1,0,0,0,514,515,1,0,0,0,515,517,
-        1,0,0,0,516,514,1,0,0,0,517,518,5,0,0,1,518,87,1,0,0,0,519,524,3,
-        4,2,0,520,521,5,63,0,0,521,523,3,4,2,0,522,520,1,0,0,0,523,526,1,
-        0,0,0,524,522,1,0,0,0,524,525,1,0,0,0,525,89,1,0,0,0,526,524,1,0,
-        0,0,527,530,3,92,46,0,528,530,3,94,47,0,529,527,1,0,0,0,529,528,
-        1,0,0,0,530,91,1,0,0,0,531,532,3,8,4,0,532,533,3,60,30,0,533,534,
-        5,62,0,0,534,535,3,96,48,0,535,93,1,0,0,0,536,537,3,8,4,0,537,538,
-        3,60,30,0,538,539,5,62,0,0,539,540,3,104,52,0,540,95,1,0,0,0,541,
-        542,3,98,49,0,542,97,1,0,0,0,543,548,3,6,3,0,544,545,5,63,0,0,545,
-        547,3,6,3,0,546,544,1,0,0,0,547,550,1,0,0,0,548,546,1,0,0,0,548,
-        549,1,0,0,0,549,99,1,0,0,0,550,548,1,0,0,0,551,552,5,42,0,0,552,
-        101,1,0,0,0,553,554,5,43,0,0,554,103,1,0,0,0,555,556,3,106,53,0,
-        556,105,1,0,0,0,557,558,5,1,0,0,558,559,3,108,54,0,559,560,5,2,0,
-        0,560,107,1,0,0,0,561,564,3,110,55,0,562,564,5,3,0,0,563,561,1,0,
-        0,0,563,562,1,0,0,0,564,565,1,0,0,0,565,563,1,0,0,0,565,566,1,0,
-        0,0,566,109,1,0,0,0,567,572,3,6,3,0,568,569,5,63,0,0,569,571,3,6,
-        3,0,570,568,1,0,0,0,571,574,1,0,0,0,572,570,1,0,0,0,572,573,1,0,
-        0,0,573,111,1,0,0,0,574,572,1,0,0,0,575,576,5,66,0,0,576,581,3,8,
-        4,0,577,578,5,63,0,0,578,580,3,8,4,0,579,577,1,0,0,0,580,583,1,0,
-        0,0,581,579,1,0,0,0,581,582,1,0,0,0,582,584,1,0,0,0,583,581,1,0,
-        0,0,584,585,5,67,0,0,585,113,1,0,0,0,586,587,5,66,0,0,587,592,3,
-        68,34,0,588,589,5,63,0,0,589,591,3,68,34,0,590,588,1,0,0,0,591,594,
-        1,0,0,0,592,590,1,0,0,0,592,593,1,0,0,0,593,595,1,0,0,0,594,592,
-        1,0,0,0,595,596,5,67,0,0,596,115,1,0,0,0,597,598,5,39,0,0,598,599,
-        3,62,31,0,599,600,5,40,0,0,600,603,3,120,60,0,601,602,5,41,0,0,602,
-        604,3,120,60,0,603,601,1,0,0,0,603,604,1,0,0,0,604,605,1,0,0,0,605,
-        606,3,118,59,0,606,117,1,0,0,0,607,608,3,104,52,0,608,119,1,0,0,
-        0,609,615,3,122,61,0,610,611,5,48,0,0,611,612,3,120,60,0,612,613,
-        5,49,0,0,613,614,3,120,60,0,614,616,1,0,0,0,615,610,1,0,0,0,615,
-        616,1,0,0,0,616,121,1,0,0,0,617,622,3,124,62,0,618,619,5,44,0,0,
-        619,621,3,124,62,0,620,618,1,0,0,0,621,624,1,0,0,0,622,620,1,0,0,
-        0,622,623,1,0,0,0,623,123,1,0,0,0,624,622,1,0,0,0,625,630,3,126,
-        63,0,626,627,5,45,0,0,627,629,3,126,63,0,628,626,1,0,0,0,629,632,
-        1,0,0,0,630,628,1,0,0,0,630,631,1,0,0,0,631,125,1,0,0,0,632,630,
-        1,0,0,0,633,638,3,128,64,0,634,635,7,6,0,0,635,637,3,128,64,0,636,
-        634,1,0,0,0,637,640,1,0,0,0,638,636,1,0,0,0,638,639,1,0,0,0,639,
-        127,1,0,0,0,640,638,1,0,0,0,641,646,3,130,65,0,642,643,7,7,0,0,643,
-        645,3,130,65,0,644,642,1,0,0,0,645,648,1,0,0,0,646,644,1,0,0,0,646,
-        647,1,0,0,0,647,129,1,0,0,0,648,646,1,0,0,0,649,654,3,132,66,0,650,
-        651,7,8,0,0,651,653,3,132,66,0,652,650,1,0,0,0,653,656,1,0,0,0,654,
-        652,1,0,0,0,654,655,1,0,0,0,655,131,1,0,0,0,656,654,1,0,0,0,657,
-        662,3,134,67,0,658,659,7,9,0,0,659,661,3,134,67,0,660,658,1,0,0,
-        0,661,664,1,0,0,0,662,660,1,0,0,0,662,663,1,0,0,0,663,133,1,0,0,
-        0,664,662,1,0,0,0,665,673,3,136,68,0,666,667,5,46,0,0,667,673,3,
-        136,68,0,668,669,5,56,0,0,669,673,3,136,68,0,670,671,5,57,0,0,671,
-        673,3,136,68,0,672,665,1,0,0,0,672,666,1,0,0,0,672,668,1,0,0,0,672,
-        670,1,0,0,0,673,135,1,0,0,0,674,679,3,56,28,0,675,676,5,66,0,0,676,
-        677,3,68,34,0,677,678,5,67,0,0,678,680,1,0,0,0,679,675,1,0,0,0,679,
-        680,1,0,0,0,680,137,1,0,0,0,681,688,3,140,70,0,682,685,3,84,42,0,
-        683,684,5,63,0,0,684,686,3,140,70,0,685,683,1,0,0,0,685,686,1,0,
-        0,0,686,688,1,0,0,0,687,681,1,0,0,0,687,682,1,0,0,0,688,139,1,0,
-        0,0,689,694,3,142,71,0,690,691,5,63,0,0,691,693,3,142,71,0,692,690,
-        1,0,0,0,693,696,1,0,0,0,694,692,1,0,0,0,694,695,1,0,0,0,695,141,
-        1,0,0,0,696,694,1,0,0,0,697,698,3,8,4,0,698,701,5,61,0,0,699,702,
-        3,68,34,0,700,702,3,114,57,0,701,699,1,0,0,0,701,700,1,0,0,0,702,
-        143,1,0,0,0,703,706,3,146,73,0,704,706,3,2,1,0,705,703,1,0,0,0,705,
-        704,1,0,0,0,706,145,1,0,0,0,707,708,7,10,0,0,708,147,1,0,0,0,86,
-        150,169,180,191,195,204,212,219,221,226,231,235,238,242,251,253,
-        258,261,264,269,281,283,290,296,303,307,315,321,323,326,329,334,
-        342,349,354,363,367,370,374,378,384,393,402,405,414,422,425,430,
-        433,436,443,446,449,462,471,478,488,494,496,500,507,512,514,524,
-        529,548,563,565,572,581,592,603,615,622,630,638,646,654,662,672,
-        679,685,687,694,701,705
+        0,454,65,1,0,0,0,455,456,7,1,0,0,456,67,1,0,0,0,457,464,3,120,60,
+        0,458,464,3,80,40,0,459,464,3,116,58,0,460,464,3,50,25,0,461,464,
+        3,14,7,0,462,464,3,12,6,0,463,457,1,0,0,0,463,458,1,0,0,0,463,459,
+        1,0,0,0,463,460,1,0,0,0,463,461,1,0,0,0,463,462,1,0,0,0,464,69,1,
+        0,0,0,465,466,7,2,0,0,466,71,1,0,0,0,467,468,7,3,0,0,468,73,1,0,
+        0,0,469,472,7,4,0,0,470,471,5,66,0,0,471,473,5,67,0,0,472,470,1,
+        0,0,0,472,473,1,0,0,0,473,75,1,0,0,0,474,475,7,5,0,0,475,77,1,0,
+        0,0,476,479,3,8,4,0,477,480,5,35,0,0,478,480,3,76,38,0,479,477,1,
+        0,0,0,479,478,1,0,0,0,480,481,1,0,0,0,481,482,3,68,34,0,482,79,1,
+        0,0,0,483,484,5,37,0,0,484,485,3,120,60,0,485,497,3,118,59,0,486,
+        488,5,3,0,0,487,486,1,0,0,0,488,491,1,0,0,0,489,487,1,0,0,0,489,
+        490,1,0,0,0,490,492,1,0,0,0,491,489,1,0,0,0,492,495,5,38,0,0,493,
+        496,3,80,40,0,494,496,3,118,59,0,495,493,1,0,0,0,495,494,1,0,0,0,
+        496,498,1,0,0,0,497,489,1,0,0,0,497,498,1,0,0,0,498,81,1,0,0,0,499,
+        502,3,68,34,0,500,502,3,114,57,0,501,499,1,0,0,0,501,500,1,0,0,0,
+        502,83,1,0,0,0,503,508,3,82,41,0,504,505,5,63,0,0,505,507,3,82,41,
+        0,506,504,1,0,0,0,507,510,1,0,0,0,508,506,1,0,0,0,508,509,1,0,0,
+        0,509,85,1,0,0,0,510,508,1,0,0,0,511,514,3,58,29,0,512,514,5,3,0,
+        0,513,511,1,0,0,0,513,512,1,0,0,0,514,517,1,0,0,0,515,513,1,0,0,
+        0,515,516,1,0,0,0,516,518,1,0,0,0,517,515,1,0,0,0,518,519,5,0,0,
+        1,519,87,1,0,0,0,520,525,3,4,2,0,521,522,5,63,0,0,522,524,3,4,2,
+        0,523,521,1,0,0,0,524,527,1,0,0,0,525,523,1,0,0,0,525,526,1,0,0,
+        0,526,89,1,0,0,0,527,525,1,0,0,0,528,531,3,92,46,0,529,531,3,94,
+        47,0,530,528,1,0,0,0,530,529,1,0,0,0,531,91,1,0,0,0,532,533,3,8,
+        4,0,533,534,3,60,30,0,534,535,5,62,0,0,535,536,3,96,48,0,536,93,
+        1,0,0,0,537,538,3,8,4,0,538,539,3,60,30,0,539,540,5,62,0,0,540,541,
+        3,104,52,0,541,95,1,0,0,0,542,543,3,98,49,0,543,97,1,0,0,0,544,549,
+        3,6,3,0,545,546,5,63,0,0,546,548,3,6,3,0,547,545,1,0,0,0,548,551,
+        1,0,0,0,549,547,1,0,0,0,549,550,1,0,0,0,550,99,1,0,0,0,551,549,1,
+        0,0,0,552,553,5,42,0,0,553,101,1,0,0,0,554,555,5,43,0,0,555,103,
+        1,0,0,0,556,557,3,106,53,0,557,105,1,0,0,0,558,559,5,1,0,0,559,560,
+        3,108,54,0,560,561,5,2,0,0,561,107,1,0,0,0,562,565,3,110,55,0,563,
+        565,5,3,0,0,564,562,1,0,0,0,564,563,1,0,0,0,565,566,1,0,0,0,566,
+        564,1,0,0,0,566,567,1,0,0,0,567,109,1,0,0,0,568,573,3,6,3,0,569,
+        570,5,63,0,0,570,572,3,6,3,0,571,569,1,0,0,0,572,575,1,0,0,0,573,
+        571,1,0,0,0,573,574,1,0,0,0,574,111,1,0,0,0,575,573,1,0,0,0,576,
+        577,5,66,0,0,577,582,3,8,4,0,578,579,5,63,0,0,579,581,3,8,4,0,580,
+        578,1,0,0,0,581,584,1,0,0,0,582,580,1,0,0,0,582,583,1,0,0,0,583,
+        585,1,0,0,0,584,582,1,0,0,0,585,586,5,67,0,0,586,113,1,0,0,0,587,
+        588,5,66,0,0,588,593,3,68,34,0,589,590,5,63,0,0,590,592,3,68,34,
+        0,591,589,1,0,0,0,592,595,1,0,0,0,593,591,1,0,0,0,593,594,1,0,0,
+        0,594,596,1,0,0,0,595,593,1,0,0,0,596,597,5,67,0,0,597,115,1,0,0,
+        0,598,599,5,39,0,0,599,600,3,62,31,0,600,601,5,40,0,0,601,604,3,
+        120,60,0,602,603,5,41,0,0,603,605,3,120,60,0,604,602,1,0,0,0,604,
+        605,1,0,0,0,605,606,1,0,0,0,606,607,3,118,59,0,607,117,1,0,0,0,608,
+        609,3,104,52,0,609,119,1,0,0,0,610,616,3,122,61,0,611,612,5,48,0,
+        0,612,613,3,120,60,0,613,614,5,49,0,0,614,615,3,120,60,0,615,617,
+        1,0,0,0,616,611,1,0,0,0,616,617,1,0,0,0,617,121,1,0,0,0,618,623,
+        3,124,62,0,619,620,5,44,0,0,620,622,3,124,62,0,621,619,1,0,0,0,622,
+        625,1,0,0,0,623,621,1,0,0,0,623,624,1,0,0,0,624,123,1,0,0,0,625,
+        623,1,0,0,0,626,631,3,126,63,0,627,628,5,45,0,0,628,630,3,126,63,
+        0,629,627,1,0,0,0,630,633,1,0,0,0,631,629,1,0,0,0,631,632,1,0,0,
+        0,632,125,1,0,0,0,633,631,1,0,0,0,634,639,3,128,64,0,635,636,7,6,
+        0,0,636,638,3,128,64,0,637,635,1,0,0,0,638,641,1,0,0,0,639,637,1,
+        0,0,0,639,640,1,0,0,0,640,127,1,0,0,0,641,639,1,0,0,0,642,647,3,
+        130,65,0,643,644,7,7,0,0,644,646,3,130,65,0,645,643,1,0,0,0,646,
+        649,1,0,0,0,647,645,1,0,0,0,647,648,1,0,0,0,648,129,1,0,0,0,649,
+        647,1,0,0,0,650,655,3,132,66,0,651,652,7,8,0,0,652,654,3,132,66,
+        0,653,651,1,0,0,0,654,657,1,0,0,0,655,653,1,0,0,0,655,656,1,0,0,
+        0,656,131,1,0,0,0,657,655,1,0,0,0,658,663,3,134,67,0,659,660,7,9,
+        0,0,660,662,3,134,67,0,661,659,1,0,0,0,662,665,1,0,0,0,663,661,1,
+        0,0,0,663,664,1,0,0,0,664,133,1,0,0,0,665,663,1,0,0,0,666,674,3,
+        136,68,0,667,668,5,46,0,0,668,674,3,136,68,0,669,670,5,56,0,0,670,
+        674,3,136,68,0,671,672,5,57,0,0,672,674,3,136,68,0,673,666,1,0,0,
+        0,673,667,1,0,0,0,673,669,1,0,0,0,673,671,1,0,0,0,674,135,1,0,0,
+        0,675,680,3,56,28,0,676,677,5,66,0,0,677,678,3,68,34,0,678,679,5,
+        67,0,0,679,681,1,0,0,0,680,676,1,0,0,0,680,681,1,0,0,0,681,137,1,
+        0,0,0,682,689,3,140,70,0,683,686,3,84,42,0,684,685,5,63,0,0,685,
+        687,3,140,70,0,686,684,1,0,0,0,686,687,1,0,0,0,687,689,1,0,0,0,688,
+        682,1,0,0,0,688,683,1,0,0,0,689,139,1,0,0,0,690,695,3,142,71,0,691,
+        692,5,63,0,0,692,694,3,142,71,0,693,691,1,0,0,0,694,697,1,0,0,0,
+        695,693,1,0,0,0,695,696,1,0,0,0,696,141,1,0,0,0,697,695,1,0,0,0,
+        698,699,3,8,4,0,699,702,5,61,0,0,700,703,3,68,34,0,701,703,3,114,
+        57,0,702,700,1,0,0,0,702,701,1,0,0,0,703,143,1,0,0,0,704,707,3,146,
+        73,0,705,707,3,2,1,0,706,704,1,0,0,0,706,705,1,0,0,0,707,145,1,0,
+        0,0,708,709,7,10,0,0,709,147,1,0,0,0,86,150,169,180,191,195,204,
+        212,219,221,226,231,235,238,242,251,253,258,261,264,269,281,283,
+        290,296,303,307,315,321,323,326,329,334,342,349,354,363,367,370,
+        374,378,384,393,402,405,414,422,425,430,433,436,443,446,449,463,
+        472,479,489,495,497,501,508,513,515,525,530,549,564,566,573,582,
+        593,604,616,623,631,639,647,655,663,673,680,686,688,695,702,706
     ];
 
     private static __ATN: antlr.ATN;
@@ -5447,6 +5456,9 @@ export class Arith_exprContext extends antlr.ParserRuleContext {
     }
     public switch_expr(): Switch_exprContext | null {
         return this.getRuleContext(0, Switch_exprContext);
+    }
+    public while_expr(): While_exprContext | null {
+        return this.getRuleContext(0, While_exprContext);
     }
     public override get ruleIndex(): number {
         return PineV6Parser.RULE_arith_expr;

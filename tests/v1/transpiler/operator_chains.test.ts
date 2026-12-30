@@ -23,12 +23,12 @@ import { compileScript } from "../../../transpiler/common";
 const DECLS = "a = 3.0\nb = 5.0\nc = 7.0\n";
 import { compile, Context } from "../../../runtime/v1";
 
-/** Evaluates a v1 expression over one bar. */
-function evaluate(expr: string): number {
+/** Evaluates an expression over one bar (v1 by default; `if` needs v2). */
+function evaluate(expr: string, version = 1): number {
   // The operands are DECLARED, not conjured. A bare `a * b / c` names nothing,
   // which `Undeclared identifier` now rejects before the operators are reached
   // — the point of this test is the operator positions, not the scope rule.
-  const { js, profile } = compileScript(`a = 3.0\nb = 5.0\nc = 7.0\nd = 11.0\nx = ${expr}\n`);
+  const { js, profile } = compileScript(`${version > 1 ? `//@version=${version}\n` : ""}a = 3.0\nb = 5.0\nc = 7.0\nd = 11.0\nx = ${expr}\n`);
   const ctx = new Context(profile);
   const exec = compile(js.replace(/\blet\b/g, "var "), ctx, Object.create(null));
   ctx.setBar(0, 10, 12, 9, 11, 100);
@@ -108,15 +108,15 @@ describe("...without swallowing an indented BLOCK", () => {
   });
 
   it("an if-EXPRESSION branch may start with a unary minus", () => {
-    expect(evaluate("if close > open\n    -1\nelse\n    -2")).toBe(-1);
+    expect(evaluate("if close > open\n    -1\nelse\n    -2", 2)).toBe(-1);
   });
 
   it("a for body may start with one", () => {
-    expect(() => compileScript("s = 0.0\nfor i = 0 to 2\n    -1\nplot(s)\n")).not.toThrow();
+    expect(() => compileScript("//@version=2\ns = 0.0\nfor i = 0 to 2\n    -1\nplot(s)\n")).not.toThrow();
   });
 
   it("a statement-if body may start with one", () => {
-    expect(() => compileScript("if close > open\n    -1\nplot(close)\n")).not.toThrow();
+    expect(() => compileScript("//@version=2\nif close > open\n    -1\nplot(close)\n")).not.toThrow();
   });
 });
 

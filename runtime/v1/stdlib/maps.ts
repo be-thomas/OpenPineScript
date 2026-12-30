@@ -39,6 +39,13 @@ function m(id: any, fn: string): Map<any, any> {
 /** Map keys compare by identity, so every key is unwrapped before use. */
 const key = (k: any): any => val(k);
 
+// TradingView RE10070: "A map cannot have more than 50000 key-value pairs. The current size is 50001."
+// (captures 6dc38e69a9, 97f37d26fc, 57eab72a91, 23cd6ec70d ...: currSize 50001, maxSize 50000).
+const MAP_MAX = 50_000;
+function mapTooLarge(size: number): never {
+    throw new Error(`A map cannot have more than ${MAP_MAX} key-value pairs. The current size is ${size}.`);
+}
+
 export const map = {
     /**
      * `map.new<keyType, valueType>()`.
@@ -74,12 +81,14 @@ export const map = {
         const at = key(k);
         const previous = target.has(at) ? target.get(at) : NaN;
         target.set(at, val(value));
+        if (target.size > MAP_MAX) mapTooLarge(target.size);
         return previous;
     },
 
     put_all: (id: any, id2: any) => {
         const target = m(id, "put_all");
         for (const [k, v] of m(id2, "put_all")) target.set(k, v);
+        if (target.size > MAP_MAX) mapTooLarge(target.size);
     },
 
     /** Returns the removed value, or na when the key was absent. */

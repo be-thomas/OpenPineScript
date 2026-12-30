@@ -76,20 +76,39 @@ function secondsOf(spec: string): number {
  * Resolution strings follow TradingView's spelling: "1"/"5"/"60" are minutes,
  * "30S" is seconds, and "D"/"W"/"M" carry an optional multiplier ("2W").
  */
-export function periodEnd(openTime: number, resolution: string): number {
+export function periodEnd(openTime: number, resolution: string, clock = true): number {
     const parsed = parseSpec(String(resolution ?? ""));
     if (!parsed) return NaN;
     const { count, unit } = parsed;
 
-    // Intraday: a plain number is MINUTES, "S" is seconds. Both are fixed spans.
-    if (unit === "") return openTime + count * 60_000;
-    if (unit === "S") return openTime + count * 1_000;
+    // Intraday: a plain number is MINUTES, "S" is seconds. Both are fixed spans, except that on a
+    // symbol that runs around the clock (`clock`) a span which does not divide 24h restarts at 00:00
+    // UTC, so its last bucket of the day ends there (TradingView, BINANCE:BTCUSDT: the 22:30 bucket
+    // of "150" closes at 00:00; "300" and "540" too). Other symbols restart at their session's open
+    // (FX:EURUSD 21:00Z, CME_MINI:ES1! 22:00Z: "150" buckets run through 00:00Z), which is not known
+    // here, so their span is left whole.
+    if (unit === "" || unit === "S") {
+        const span = count * (unit === "" ? 60_000 : 1_000);
+        const end = openTime + span;
+        if (!clock || span >= DAY_MS || DAY_MS % span === 0) return end;
+        return Math.min(end, (Math.floor(openTime / DAY_MS) + 1) * DAY_MS);
+    }
 
     const d = new Date(openTime);
     if (unit === "D") d.setUTCDate(d.getUTCDate() + count);
     else if (unit === "W") d.setUTCDate(d.getUTCDate() + count * 7);
     else d.setUTCMonth(d.getUTCMonth() + count);
-    return d.getTime();
+    const end = d.getTime();
+    // nD and nW (n >= 2) restart every calendar year, so the year's last bucket is short.
+    if (count > 1 && unit === "D") return Math.min(end, Date.UTC(new Date(openTime).getUTCFullYear() + 1, 0, 1));
+    if (count > 1 && unit === "W") return Math.min(end, firstMonday(new Date(openTime).getUTCFullYear() + 1));
+    return end;
+}
+
+/** 00:00 UTC of the first Monday on or after Jan 1 of `year`. */
+function firstMonday(year: number): number {
+  const jan1 = Date.UTC(year, 0, 1);
+  return jan1 + ((8 - new Date(jan1).getUTCDay()) % 7) * DAY_MS;
 }
 
 type Spec = { count: number; unit: string };
@@ -112,61 +131,103 @@ function parseSpec(spec: string): Spec | null {
   return parsed;
 }
 
-/** Whole months from 1970-01 — the grouping key for a monthly timeframe. */
-const monthsSinceEpoch = (t: number): number => {
-  const d = new Date(t);
-  return d.getUTCFullYear() * 12 + d.getUTCMonth();
-};
-
-/** Whole weeks from the Monday on or before 1970-01-01. */
-const weeksSinceEpoch = (t: number): number => {
-  // 1970-01-01 was a THURSDAY, so `floor(t / 604800000)` groups Thursday to
-  // Wednesday. A Pine weekly bar starts on Monday, which is three days earlier;
-  // shifting the origin back by those three days is the whole correction.
-  const MONDAY_OFFSET = 3 * 86400000;
-  return Math.floor((t + MONDAY_OFFSET) / 604800000);
-};
-
 /**
- * Which period of `spec` the instant `t` falls in.
- *
- * Two bars share a period index exactly when they belong to the same bar of
- * that timeframe. That is all a caller needs, so the origin does not matter as
- * long as it is stable — except for weeks and months, where it decides which
- * DAY a bar starts on and is therefore visible.
- *
- * Seconds, minutes and days divide the epoch evenly and are grouped modularly.
- * Weeks are grouped from a Monday. Months are grouped by the CALENDAR, because
- * they are not a fixed length: "1M" is 28 to 31 days, and a nominal 30-day
- * window drifts a whole month out of step inside two years.
+ * The opening time of the `spec` period that contains `t`: the ONE bucket rule of the engine.
+ * `time(tf)`, `time_close(tf)`, `timeframe.change(tf)`, `request.security` buckets,
+ * `timeframe_bars_back` and the session-less `W`/`M` all read it. TradingView's rules (probes
+ * dev-docs/tv-parity/_probes/vprobe-pr41-buckets, BINANCE:BTCUSDT; time("3D"), time_close("3D"),
+ * timeframe.change("3D") and request.security(.., "3D", time, lookahead_on) agree in v2 to v6):
+ * - seconds and minutes count from the epoch; on a symbol that runs around the clock (`clock`) a span
+ *   under a day restarts at 00:00 UTC, so one that does not divide 24h ends its last bucket early
+ *   (5h: 00-05, 05-10, 10-15, 15-20, 20-24; "150": 00:00, 02:30, ... 22:30);
+ * - "D" is the UTC day; nD (n >= 2) counts from Jan 1 of each year, the year's last bucket short;
+ * - "W" is the week from Monday; nW (n >= 2) counts from the year's first Monday on or after Jan 1,
+ *   a week belongs to the year of its Monday, the year's last bucket short;
+ * - "M" counts calendar months from year 0 (as before), so "5M" is not tied to the calendar year.
+ * Weeks and months have a visible origin (the day a bar starts on); the rest only needs to be stable.
  *
  * Returns NaN for a spec that is not a timeframe, which no bar can match.
  */
-export function periodIndex(t: number, spec: string): number {
+export function periodStart(t: number, spec: string, clock = true): number {
   const parsed = parseSpec(spec);
   if (!parsed || !Number.isFinite(t)) return NaN;
   const { count, unit } = parsed;
 
-  if (unit === "M") return Math.floor(monthsSinceEpoch(t) / count);
-  if (unit === "W") return Math.floor(weeksSinceEpoch(t) / count);
+  if (unit === "M") {
+    const d = new Date(t);
+    const index = d.getUTCFullYear() * 12 + d.getUTCMonth();
+    const aligned = index - (((index % count) + count) % count);
+    return Date.UTC(Math.floor(aligned / 12), ((aligned % 12) + 12) % 12, 1);
+  }
+  const midnight = Math.floor(t / DAY_MS) * DAY_MS;
+  if (unit === "W") {
+    // 1970-01-01 was a THURSDAY, so `floor(t / 604800000)` groups Thursday to Wednesday; a Pine
+    // weekly bar starts on Monday, three days earlier.
+    const monday = Math.floor((midnight + 3 * DAY_MS) / WEEK_MS) * WEEK_MS - 3 * DAY_MS;
+    if (count === 1) return monday;
+    let y = new Date(monday).getUTCFullYear();
+    let fm = firstMonday(y);
+    if (monday < fm) fm = firstMonday(--y);
+    return fm + Math.floor((monday - fm) / WEEK_MS / count) * count * WEEK_MS;
+  }
+  if (unit === "D") {
+    if (count === 1) return midnight;
+    const jan1 = Date.UTC(new Date(t).getUTCFullYear(), 0, 1);
+    return jan1 + Math.floor((t - jan1) / (count * DAY_MS)) * count * DAY_MS;
+  }
+  const spanMs = count * (unit === "" ? 60_000 : 1_000);
+  return clock ? clockStart(t, spanMs) : Math.floor(t / spanMs) * spanMs;
+}
 
-  const span = specSeconds(spec);
-  return Number.isFinite(span) ? clockBucket(t, span * 1000) : NaN;
+/**
+ * `timeframe_bars_back` (v6): the opening time of the period `steps` periods before the one that
+ * contains `t` (a negative `steps` goes forward). TradingView (probes vprobe-pr41-buckets tbb, 1D and
+ * 1h charts of BINANCE:BTCUSDT):
+ * - minutes and seconds step through the buckets `periodStart` makes, so the short last bucket of a
+ *   day on a 24x7 symbol is one period ("150": 20:00, 22:30, 00:00, 02:30 ...);
+ * - nD and nW move the BAR's time by `steps` nominal periods and take the bucket of that instant, so
+ *   across a year's short last bucket the answer depends on the bar inside the bucket (3D, bars of
+ *   2023-12-28 and 12-29 both in the 12-27 bucket: one period ahead is 12-30 and 2024-01-01);
+ * - months step by calendar month.
+ * Arithmetic, not a loop over periods: the offset is a script value, and stepping one period at a time
+ * made `timeframe_bars_back = 50000000` on "1" take seconds per bar. NaN for a spec that is not a timeframe.
+ */
+export function periodStep(t: number, spec: string, steps: number, clock = true): number {
+  const parsed = parseSpec(spec);
+  if (!parsed || !Number.isFinite(t) || !Number.isFinite(steps)) return NaN;
+  const { count, unit } = parsed;
+  const start = periodStart(t, spec, clock);
+  if (unit === "M") {
+    const d = new Date(start);
+    const index = d.getUTCFullYear() * 12 + d.getUTCMonth() - steps * count;
+    return Date.UTC(Math.floor(index / 12), ((index % 12) + 12) % 12, 1);
+  }
+  if (unit === "D" || unit === "W") return periodStart(t - steps * count * (unit === "D" ? DAY_MS : WEEK_MS), spec, clock);
+  const span = count * (unit === "" ? 60_000 : 1_000);
+  if (!clock || span >= DAY_MS || DAY_MS % span === 0) return start - steps * span;
+  const per = Math.ceil(DAY_MS / span);
+  const day = Math.floor(start / DAY_MS);
+  const at = day * per + (start - day * DAY_MS) / span - steps;
+  const to = Math.floor(at / per);
+  return to * DAY_MS + (at - to * per) * span;
+}
+
+/** Which period of `spec` the instant `t` falls in: two bars share it exactly when they are in one bar of that timeframe. */
+export function periodIndex(t: number, spec: string, clock = true): number {
+  return periodStart(t, spec, clock);
 }
 
 const DAY_MS = 86400000;
+const WEEK_MS = 7 * DAY_MS;
 
 /**
- * The clock bucket of `t` for a span of `spanMs`. A span under a day restarts at
- * 00:00 UTC each day, so one that does not divide 24h ends its last bucket early
- * (5h: 00-05, 05-10, 10-15, 15-20, 20-24), as TradingView's do on a 24x7 symbol
- * (popular-author capture batch 2026-11-21). For a span that divides the day it
- * is the plain `floor(t / span)`; from a day up there is no restart to make.
+ * The opening time of the clock bucket of `t` for a span of `spanMs`. A span under a day restarts at
+ * 00:00 UTC each day; from a day up there is no restart to make.
  */
-function clockBucket(t: number, spanMs: number): number {
-  if (spanMs >= DAY_MS) return Math.floor(t / spanMs);
-  const day = Math.floor(t / DAY_MS);
-  return day * Math.ceil(DAY_MS / spanMs) + Math.floor((t - day * DAY_MS) / spanMs);
+function clockStart(t: number, spanMs: number): number {
+  if (spanMs >= DAY_MS) return Math.floor(t / spanMs) * spanMs;
+  const day = Math.floor(t / DAY_MS) * DAY_MS;
+  return day + Math.floor((t - day) / spanMs) * spanMs;
 }
 
 /** One OHLCV bar — the same shape `SecurityCandle` has in context.ts. */
@@ -191,13 +252,9 @@ export interface Candle {
 export function aggregate(bars: readonly Candle[], spec: string): Candle[] {
   const out: Candle[] = [];
   let period: number | null = null;
-  // Multi-day bars count from the first bar's day, as DerivedSeries does.
-  const p = parseSpec(spec);
-  const nDay = p && p.unit === "D" && p.count > 1 ? p.count * DAY_MS : 0;
-  const anchor = bars.length ? Math.floor(bars[0].time / DAY_MS) * DAY_MS : 0;
 
   for (const bar of bars) {
-    const at = nDay ? Math.floor((bar.time - anchor) / nDay) : periodIndex(bar.time, spec);
+    const at = periodIndex(bar.time, spec);
     if (!Number.isFinite(at)) return [];
 
     if (period !== at) {
@@ -253,13 +310,8 @@ export class DerivedSeries {
    * stay on the clock; so does the first session of the series, whose start is
    * not known. Days, weeks and months are calendar buckets either way.
    */
-  /** An nD spec's span (n > 1), and the UTC day its first folded bar opened in. */
-  private readonly multiDayMs: number = 0;
-  private dayAnchor: number | undefined;
-
   constructor(private readonly spec: string, private readonly chartMs?: number) {
     const p = parseSpec(spec);
-    if (p && p.unit === "D" && p.count > 1) this.multiDayMs = p.count * DAY_MS;
     this.intraday = !!p && (p.unit === "" || p.unit === "S") && chartMs !== undefined && chartMs > 0;
     this.spanMs = this.intraday ? specSeconds(spec) * 1000 : 0;
   }
@@ -268,14 +320,11 @@ export class DerivedSeries {
   private keyOf(t: number): string {
     if (!this.intraday) {
       this.prevT = t;
-      // Multi-day bars count from the chart's first bar, not the epoch: TradingView (probe r6 p1, BINANCE:BTCUSDT
-      // 1h from 2026-01-01) opens its 4D bars 01-01, 01-05, 01-09 (day % 4 == 2) and its 3D bars 01-01, 01-04.
-      if (this.multiDayMs > 0 && this.dayAnchor !== undefined) return String(Math.floor((t - this.dayAnchor) / this.multiDayMs));
       return String(periodIndex(t, this.spec));
     }
     if (this.prevT !== undefined && t - this.prevT > Math.max(this.chartMs!, this.spanMs)) this.session = t;
     this.prevT = t;
-    return this.session === null ? `c${clockBucket(t, this.spanMs)}` : `s${this.session}:${Math.floor((t - this.session) / this.spanMs)}`;
+    return this.session === null ? `c${clockStart(t, this.spanMs)}` : `s${this.session}:${Math.floor((t - this.session) / this.spanMs)}`;
   }
 
   /** The bucket a bar at `t` WOULD be in, leaving the state alone. */
@@ -312,7 +361,6 @@ export class DerivedSeries {
     }
     for (; i < seen; i++) {
       const bar = bars[i];
-      if (i === 0) this.dayAnchor = Math.floor(bar.time / DAY_MS) * DAY_MS;
       this.saved = { session: this.session, prevT: this.prevT, curKey: this.curKey };
       const key = this.keyOf(bar.time);
       if (!Number.isFinite(this.intraday ? 0 : periodIndex(bar.time, this.spec))) { this.candles.length = 0; this.valid = false; this.upto = seen; this.anchor = undefined; return; }

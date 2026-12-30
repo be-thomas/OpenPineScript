@@ -26,6 +26,7 @@
 import { Context } from "../context";
 import { val } from "../../../utils/v2/common";
 import { paletteColor } from "../palette";
+import { freshArray } from "../arrayMutations";
 
 const v = (x: any): any => val(x);
 const n = (x: any): number => Number(val(x));
@@ -65,8 +66,9 @@ function nx(x: any, xloc: any): number {
 
 /** Assigns an x coordinate, truncated when the drawing is placed by bar index. */
 function setX(ctx: Context, id: any, fn: string, prop: string, value: any): void {
-    const p = ctx.getDrawing(id, fn).props;
+    const d = ctx.getDrawing(id, fn), p = d.props;
     p[prop] = nx(value, p.xloc);
+    ctx.checkDrawingX(d.kind, p, fn, [prop]);
 }
 
 /** Assigns a NUMERIC property — coordinates and widths. */
@@ -200,6 +202,27 @@ function or(supplied: any, fallback: any): any {
     return supplied !== undefined ? supplied : fallback;
 }
 
+/**
+ * A line or box border width: a whole number of pixels. v6 accepts a float expression there (`1 + hits / 2`,
+ * int / int being float) and TradingView truncates it: 1.5 -> 1, 2.5 -> 2, 2.67 -> 2 for line.new, line.set_width,
+ * box.new(border_width =) and box.set_border_width (_probes/r2d-2026-12 width-v6).
+ */
+function widthOf(x: any): number {
+    const w = n(x);
+    return Number.isFinite(w) ? Math.trunc(w) : w;
+}
+
+/**
+ * A drawing's text or tooltip: an na string is the empty text. TradingView shows "" for `label.new(x, y, na)`,
+ * `box.new(..., text = na)`, `table.cell(t, c, r, na)` and their `set_text` / `cell_set_text` / tooltip forms,
+ * literal `na` or an na string variable, on v4, v5 and v6 (_probes/r2d-2026-12 natext-v5/v6, natext2-v4); a
+ * literal `na` reached the drawing as a number and printed "NaN".
+ */
+function textOf(x: any): string {
+    const t = v(x);
+    return t === null || t === undefined || (typeof t === "number" && Number.isNaN(t)) ? "" : String(t);
+}
+
 /** The x a point contributes, given the drawing's own `xloc`. */
 function pointX(point: any, xloc: any): number {
     const at = val(point) ?? {};
@@ -260,7 +283,7 @@ export const line = {
             x2: points ? pointX(y1, where) : nx(x2, where),
             y2: points ? pointY(y1)        : n(y2),
             xloc: v(where), extend: v(or(ex, "none")), color: v(or(co, paletteColor(ctx, "blue"))),
-            style: v(or(st, "solid")), width: n(or(wd, 1)),
+            style: v(or(st, "solid")), width: widthOf(or(wd, 1)),
         });
     },
 
@@ -268,7 +291,7 @@ export const line = {
     set_y1: (ctx: Context, id: any, y: any) => setNum(ctx, id, "line.set_y1", "y1", y),
     set_x2: (ctx: Context, id: any, x: any) => setX(ctx, id, "line.set_x2", "x2", x),
     set_y2: (ctx: Context, id: any, y: any) => setNum(ctx, id, "line.set_y2", "y2", y),
-    set_width: (ctx: Context, id: any, width: any) => setNum(ctx, id, "line.set_width", "width", width),
+    set_width: (ctx: Context, id: any, width: any) => setProp(ctx, id, "line.set_width", "width", widthOf(width)),
     /**
      * `line.set_xloc(id, x1, x2, xloc)` — both x coordinates AND what they
      * mean, in one call, because changing `xloc` alone would reinterpret bar
@@ -298,10 +321,12 @@ export const line = {
     set_xy1: (ctx: Context, id: any, x: any, y: any) => {
         const p = ctx.getDrawing(id, "line.set_xy1").props;
         p.x1 = nx(x, p.xloc); p.y1 = n(y);
+        ctx.checkDrawingX("line", p, "line.set_xy1", ["x1"]);
     },
     set_xy2: (ctx: Context, id: any, x: any, y: any) => {
         const p = ctx.getDrawing(id, "line.set_xy2").props;
         p.x2 = nx(x, p.xloc); p.y2 = n(y);
+        ctx.checkDrawingX("line", p, "line.set_xy2", ["x2"]);
     },
 
     /**
@@ -390,11 +415,11 @@ export const label = {
         return ctx.newDrawing("label", {
             x: point ? pointX(x, where) : nx(x, where),
             y: point ? pointY(x)        : n(y),
-            text: String(v(or(tx, "")) ?? ""),
+            text: textOf(or(tx, "")),
             xloc: v(where), yloc: v(or(yl, "price")), color: v(or(co, paletteColor(ctx, "blue"))),
             style: v(or(st, "label_down")), textcolor: v(or(tc, labelTextColor(ctx))),
             size: v(or(sz, "normal")), textalign: v(or(ta, "center")),
-            tooltip: String(v(or(tt, "")) ?? ""),
+            tooltip: textOf(or(tt, "")),
             text_font_family: v(or(ff, "default")),
             ...overlay(fo),
             ...formatting(tf),
@@ -403,7 +428,7 @@ export const label = {
 
     set_x: (ctx: Context, id: any, x: any) => setX(ctx, id, "label.set_x", "x", x),
     set_y: (ctx: Context, id: any, y: any) => setNum(ctx, id, "label.set_y", "y", y),
-    set_text: (ctx: Context, id: any, text: any) => setProp(ctx, id, "label.set_text", "text", text),
+    set_text: (ctx: Context, id: any, text: any) => setProp(ctx, id, "label.set_text", "text", textOf(text)),
     /**
      * `label.set_xloc(id, x, xloc)` — the reference's signature. The same
      * defect `line.set_xloc` had: this took `(id, xloc)`. Fixed from the
@@ -425,7 +450,7 @@ export const label = {
     set_text_formatting: (ctx: Context, id: any, text_formatting: any) =>
         setProp(ctx, id, "label.set_text_formatting", "text_formatting", Number(v(text_formatting)) || 0),
     set_textalign: (ctx: Context, id: any, textalign: any) => setProp(ctx, id, "label.set_textalign", "textalign", textalign),
-    set_tooltip: (ctx: Context, id: any, tooltip: any) => setProp(ctx, id, "label.set_tooltip", "tooltip", tooltip),
+    set_tooltip: (ctx: Context, id: any, tooltip: any) => setProp(ctx, id, "label.set_tooltip", "tooltip", textOf(tooltip)),
 
     get_x: (ctx: Context, id: any) => getProp(ctx, id, "label.get_x", "x"),
     get_y: (ctx: Context, id: any) => getProp(ctx, id, "label.get_y", "y"),
@@ -438,6 +463,7 @@ export const label = {
     set_xy: (ctx: Context, id: any, x: any, y: any) => {
         const p = ctx.getDrawing(id, "label.set_xy").props;
         p.x = nx(x, p.xloc); p.y = n(y);
+        ctx.checkDrawingX("label", p, "label.set_xy", ["x"]);
     },
 
     delete: (ctx: Context, id: any) => {
@@ -527,11 +553,14 @@ export const box = {
             top:    points ? pointY(left)        : n(top),
             right:  points ? pointX(top, where)  : nx(right, where),
             bottom: points ? pointY(top)         : n(bottom),
-            border_color: v(or(bc, paletteColor(ctx, "blue"))), border_width: n(or(bw, 1)),
+            border_color: v(or(bc, paletteColor(ctx, "blue"))), border_width: widthOf(or(bw, 1)),
             border_style: v(or(bs, "solid")), extend: v(or(ex, "none")),
             xloc: v(where), bgcolor: v(or(bg, paletteColor(ctx, "blue"))),
-            text: v(or(tx, "")), text_size: v(or(ts, "auto")),
-            text_color: v(or(tc, paletteColor(ctx, "black"))), text_halign: v(or(th, "center")),
+            text: textOf(or(tx, "")), text_size: v(or(ts, "auto")),
+            // The default text colour follows label.new's: black on v5 (#363A45), WHITE on v6 (TradingView
+            // probe _probes/r3h-2026-12/b1: box.new(..., text = "A") and box.set_text on a box made without
+            // text; v4's box.new has no text).
+            text_color: v(or(tc, labelTextColor(ctx))), text_halign: v(or(th, "center")),
             text_valign: v(or(tv, "center")), text_wrap: v(or(tw, "none")),
             text_font_family: v(or(ff, "default")),
             ...overlay(fo),
@@ -543,7 +572,7 @@ export const box = {
     set_top: (ctx: Context, id: any, top: any) => setNum(ctx, id, "box.set_top", "top", top),
     set_right: (ctx: Context, id: any, right: any) => setX(ctx, id, "box.set_right", "right", right),
     set_bottom: (ctx: Context, id: any, bottom: any) => setNum(ctx, id, "box.set_bottom", "bottom", bottom),
-    set_border_width: (ctx: Context, id: any, width: any) => setNum(ctx, id, "box.set_border_width", "border_width", width),
+    set_border_width: (ctx: Context, id: any, width: any) => setProp(ctx, id, "box.set_border_width", "border_width", widthOf(width)),
     set_border_color: (ctx: Context, id: any, color: any) => setProp(ctx, id, "box.set_border_color", "border_color", color),
     set_border_style: (ctx: Context, id: any, style: any) => setProp(ctx, id, "box.set_border_style", "border_style", style),
     set_extend: (ctx: Context, id: any, extend: any) => setProp(ctx, id, "box.set_extend", "extend", extend),
@@ -577,7 +606,7 @@ export const box = {
      * TradingView's own lines-and-boxes example calls — died with "'box' has no
      * method 'set_text'".
      */
-    set_text: (ctx: Context, id: any, text: any) => setProp(ctx, id, "box.set_text", "text", text),
+    set_text: (ctx: Context, id: any, text: any) => setProp(ctx, id, "box.set_text", "text", textOf(text)),
     set_text_size: (ctx: Context, id: any, text_size: any) => setProp(ctx, id, "box.set_text_size", "text_size", text_size),
     /** v6. */
     set_text_formatting: (ctx: Context, id: any, text_formatting: any) =>
@@ -596,6 +625,7 @@ export const box = {
     set_lefttop: (ctx: Context, id: any, left: any, top: any) => {
         const p = ctx.getDrawing(id, "box.set_lefttop").props;
         p.left = nx(left, p.xloc); p.top = n(top);
+        ctx.checkDrawingX("box", p, "box.set_lefttop", ["left"]);
     },
     /** The `chart.point` spellings of the two corner setters. */
     set_top_left_point: (ctx: Context, id: any, point: any) =>
@@ -606,6 +636,7 @@ export const box = {
     set_rightbottom: (ctx: Context, id: any, right: any, bottom: any) => {
         const p = ctx.getDrawing(id, "box.set_rightbottom").props;
         p.right = nx(right, p.xloc); p.bottom = n(bottom);
+        ctx.checkDrawingX("box", p, "box.set_rightbottom", ["right"]);
     },
 
     delete: (ctx: Context, id: any) => {
@@ -636,9 +667,22 @@ export const box = {
 // ── table ───────────────────────────────────────────────────────────────────
 
 /** Writes one property of one cell, creating the cell if it is not there yet. */
+/**
+ * TradingView RE10040: "Row -1 is out of table bounds, number of rows is 6." -- a cell outside the
+ * table's columns x rows halts the script (capture 14ef5055fd: `for i = 0 to n - 1` with n = 0 wrote row -1).
+ */
+function checkCell(p: Record<string, any>, column: any, row: any): void {
+    const c = Math.trunc(n(column)), r = Math.trunc(n(row));
+    if (Number.isFinite(c) && Number.isFinite(p.columns) && (c < 0 || c >= p.columns))
+        throw new Error(`Column ${c} is out of table bounds, number of columns is ${p.columns}.`);
+    if (Number.isFinite(r) && Number.isFinite(p.rows) && (r < 0 || r >= p.rows))
+        throw new Error(`Row ${r} is out of table bounds, number of rows is ${p.rows}.`);
+}
+
 function setCell(ctx: Context, table_id: any, fn: string,
                  column: any, row: any, key: string, value: any): void {
     const p = ctx.getDrawing(table_id, `table.${fn}`).props;
+    checkCell(p, column, row);
     const at = `${n(column)},${n(row)}`;
     const cell = p.cells.get(at) ?? {};
     cell[key] = value;
@@ -649,16 +693,21 @@ export const table = {
     new: (
         ctx: Context, position: any, columns: any, rows: any,
         bgcolor: any = null, frame_color: any = null, frame_width: any = 0,
-        border_color: any = null, border_width: any = 0,
+        border_color: any = null, border_width: any = 0, force_overlay?: any,
     ) => {
-        // One table per position: a new one deletes the one already there (TradingView probe t03:
-        // two at top_right and one at bottom_left leave table.all.size() == 2).
+        // One table per position and pane: a new one deletes the one already there (TradingView probe t03:
+        // two at top_right and one at bottom_left leave table.all.size() == 2). A table in the script's own pane and
+        // a force_overlay one on the chart keep both (drawings-triage r5).
         const where = v(position);
-        for (const id of ctx.drawingIds("table")) {
-            if ((ctx as any).drawings.get(id)?.props.position === where) ctx.deleteDrawing(id);
+        const chartPane = (props: any) => Boolean(props.force_overlay) || Boolean(ctx.scriptMeta?.overlay);
+        const here = chartPane(overlay(force_overlay));
+        // A library's demo table is never shown, so it replaces nothing of the importer's.
+        if (!ctx.inLibraryTopLevel()) for (const id of ctx.drawingIds("table")) {
+            const old = (ctx as any).drawings.get(id)?.props;
+            if (old?.position === where && chartPane(old) === here) ctx.deleteDrawing(id);
         }
         return ctx.newDrawing("table", {
-            position: where, columns: n(columns), rows: n(rows),
+            position: where, ...overlay(force_overlay), columns: n(columns), rows: n(rows),
             bgcolor: v(bgcolor), frame_color: v(frame_color), frame_width: n(frame_width),
             border_color: v(border_color), border_width: n(border_width),
             // Cells are sparse — a table is usually mostly empty, and a dense
@@ -676,11 +725,12 @@ export const table = {
         text_formatting: any = undefined,
     ) => {
         const p = ctx.getDrawing(table_id, "table.cell").props;
+        checkCell(p, column, row);
         p.cells.set(`${n(column)},${n(row)}`, {
-            text: String(v(text) ?? ""), width: n(width), height: n(height),
+            text: textOf(text), width: n(width), height: n(height),
             text_color: v(text_color), text_halign: v(text_halign),
             text_valign: v(text_valign), text_size: v(text_size), bgcolor: v(bgcolor),
-            tooltip: String(v(tooltip) ?? ""), text_font_family: v(text_font_family),
+            tooltip: textOf(tooltip), text_font_family: v(text_font_family),
             ...formatting(text_formatting),
         });
     },
@@ -711,10 +761,10 @@ export const table = {
         setCell(ctx, table_id, "cell_set_text_font_family", column, row, "text_font_family", v(family)),
 
     cell_set_tooltip: (ctx: Context, table_id: any, column: any, row: any, tooltip: any) =>
-        setCell(ctx, table_id, "cell_set_tooltip", column, row, "tooltip", String(v(tooltip) ?? "")),
+        setCell(ctx, table_id, "cell_set_tooltip", column, row, "tooltip", textOf(tooltip)),
 
     cell_set_text: (ctx: Context, table_id: any, column: any, row: any, text: any) =>
-        setCell(ctx, table_id, "cell_set_text", column, row, "text", String(v(text) ?? "")),
+        setCell(ctx, table_id, "cell_set_text", column, row, "text", textOf(text)),
 
     cell_set_bgcolor: (ctx: Context, table_id: any, column: any, row: any, bgcolor: any) =>
         setCell(ctx, table_id, "cell_set_bgcolor", column, row, "bgcolor", v(bgcolor)),
@@ -773,8 +823,23 @@ export const table = {
     /** Every table the script has made and not deleted, oldest first. @getter */
     all: (ctx: Context): string[] => ctx.drawingIds("table"),
 
-    clear: (ctx: Context, id: any) => {
-        ctx.getDrawing(id, "table.clear").props.cells.clear();
+    /**
+     * `table.clear(id, start_column, start_row, end_column, end_row)` removes the cells in that range (TradingView
+     * drawings-triage r4: the cells outside it stay); with no range, every cell. A missing bound is the table's edge.
+     */
+    clear: (ctx: Context, id: any, start_column?: any, start_row?: any, end_column?: any, end_row?: any) => {
+        const p = ctx.getDrawing(id, "table.clear").props;
+        if (start_column === undefined && start_row === undefined && end_column === undefined && end_row === undefined) {
+            p.cells.clear();
+            return;
+        }
+        const bound = (x: any, edge: number) => (x === undefined || Number.isNaN(n(x)) ? edge : n(x));
+        const c0 = bound(start_column, 0), r0 = bound(start_row, 0);
+        const c1 = bound(end_column, p.columns - 1), r1 = bound(end_row, p.rows - 1);
+        for (const key of [...p.cells.keys()]) {
+            const [c, r] = key.split(",").map(Number);
+            if (c >= c0 && c <= c1 && r >= r0 && r <= r1) p.cells.delete(key);
+        }
     },
     delete: (ctx: Context, id: any) => {
         ctx.deleteDrawing(v(id));
@@ -887,12 +952,15 @@ export const polyline = {
         line_style: any = "solid", line_width: any = 1, force_overlay: any = false,
     ) => {
         // An `na` array is valid Pine (TradingView creates an empty polyline).
-        const raw = v(points);
+        const raw = freshArray(v(points));
         const isNa = raw === undefined || raw === null || (typeof raw === "number" && Number.isNaN(raw));
         if (!isNa && !Array.isArray(raw)) {
             throw new Error("polyline.new: points must be an array of chart.point objects");
         }
         const list: any[] = isNa ? [] : raw;
+        // TradingView RE10068 (capture 6d78e4bb3c: 16536 points, maxCountPoints 10000).
+        if (list.length > 10000)
+            throw new Error(`'polyline.new()' is used with an array of ${list.length} points. The maximum is 10000.`);
         return ctx.newDrawing("polyline", {
             points: list.map(p => ({ ...v(p) })),
             curved: Boolean(v(curved)), closed: Boolean(v(closed)),
@@ -924,6 +992,14 @@ export const polyline = {
 //   linefill.set_color(id, color)
 //   linefill.all      "a read-only array containing the IDs of all linefills"
 
+function fillLine(ctx: Context, id: any, fn: string, prop: "line1" | "line2"): any {
+    const gone = ctx.deletedLinefills.get(String(v(id)));
+    // Live or deleted, a fill answers na for a line that is itself gone (TradingView probe
+    // vprobe-drawings2-2026-12 lfdl_v5/v6: linefill.new on a deleted line, then get_line1 is na).
+    const got = gone ? gone[prop] : getProp(ctx, id, fn, prop);
+    return (ctx as any).drawings.has(String(got)) ? got : NaN;
+}
+
 export const linefill = {
     /**
      * A linefill on an `na` line is `na` and creates nothing.
@@ -939,14 +1015,24 @@ export const linefill = {
         const l2 = v(line2);
         const isNa = (x: any) => x === null || x === undefined || (typeof x === "number" && Number.isNaN(x));
         if (isNa(l1) || isNa(l2)) return NaN;
+        // One linefill per pair of lines, in either order: a new one on a pair that already has one
+        // takes over that linefill (new colour, same object), so the count does not grow and the
+        // earlier handle still answers get_line1/get_line2 (TradingView probe
+        // _probes/drawings-2026-12/linefill-semantics: S1 lf=2 with f1line1=ok, S2 lf=2).
+        for (const id of ctx.drawingIds("linefill")) {
+            const p = (ctx as any).drawings.get(id)?.props;
+            if (p && ((p.line1 === l1 && p.line2 === l2) || (p.line1 === l2 && p.line2 === l1))) { p.color = v(color); return id; }
+        }
         return ctx.newDrawing("linefill", { line1: l1, line2: l2, color: v(color) });
     },
 
     set_color: (ctx: Context, id: any, color: any) =>
         setProp(ctx, id, "linefill.set_color", "color", color),
 
-    get_line1: (ctx: Context, id: any) => getProp(ctx, id, "linefill.get_line1", "line1"),
-    get_line2: (ctx: Context, id: any) => getProp(ctx, id, "linefill.get_line2", "line2"),
+    // A deleted linefill still returns its lines; na only for a line that is itself deleted
+    // (TradingView probe vprobe-drawings-2026-12 lfdel_v5/v6: D1 l1=46947.6, D3 g1=ok g2=na).
+    get_line1: (ctx: Context, id: any) => fillLine(ctx, id, "linefill.get_line1", "line1"),
+    get_line2: (ctx: Context, id: any) => fillLine(ctx, id, "linefill.get_line2", "line2"),
 
     delete: (ctx: Context, id: any) => {
         ctx.deleteDrawing(v(id));

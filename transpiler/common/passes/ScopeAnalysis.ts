@@ -20,6 +20,14 @@ export interface Declaration {
   column: number;
 }
 
+export interface Assignment {
+  name: string;
+  value: any;
+  conditions: any[];
+  inLoop: boolean;
+  compound: boolean;
+}
+
 export interface ScopeInfo {
   /** name → position of its first '=' binding, script scope only. */
   declared: ReadonlyMap<string, Declaration>;
@@ -50,10 +58,29 @@ export interface ScopeInfo {
    * positive rejects a script outright.
    */
   booleans: ReadonlySet<string>;
+  /**
+   * `booleans` before the `notBool` filter: every script-scope name bound to a
+   * bool, even when a function parameter or local elsewhere reuses the name.
+   * Only the v6 if/switch fallthrough reads it (a missing branch is `false` for
+   * a bool tail, else `na`); the other consumers need the stricter set above.
+   */
+  fallthroughBooleans: ReadonlySet<string>;
+  /**
+   * Names declared with different static types in different blocks (`float
+   * adjacent` in one, `bool adjacent` in another): TradingView compiles both, so
+   * no type can be proved for the name from its declarations alone.
+   */
+  ambiguousTypes?: ReadonlySet<string>;
   /** user-defined function names. */
   functions: ReadonlySet<string>;
   /** all identifiers bound anywhere, including function parameters and loop vars. */
   bound: ReadonlySet<string>;
+  /**
+   * `bound` minus names bound ONLY as a user function: every name some variable,
+   * parameter or loop counter binds. A library exporting `high()` binds the
+   * function, not a value, so a bare `high` in it is still the built-in series.
+   */
+  values?: ReadonlySet<string>;
   /**
    * Names bound INSIDE a function body — parameters and locals.
    *
@@ -112,6 +139,11 @@ export interface ScopeInfo {
    */
   mayReturnTuple: ReadonlySet<string>;
   /**
+   * User functions with at least one parameter whose value is an `if` / `switch` block. TradingView
+   * skips the tuple-size check for `[a, b] = f(k)` against exactly these (probes w_c7_*, vprobe-errorsCD-2026-12).
+   */
+  conditionalTupleFunctions?: ReadonlySet<string>;
+  /**
    * name → its Pine TYPE, where that is knowable without evaluating anything.
    *
    * v5 dispatches an overloaded method on its receiver: "The underlying type of
@@ -144,6 +176,40 @@ export interface ScopeInfo {
    * which also requires the name to be bound once and never reassigned.
    */
   constInits?: ReadonlyMap<string, any>;
+  /**
+   * Every script-scope `:=` (and compound `+=` …), with what decides the
+   * variable's qualifier on TradingView: the value assigned, the conditions
+   * of the `if`/`switch` blocks around it, and whether a loop encloses it.
+   * v6 reads these to tell a `series` mutable from one that stays `simple`
+   * (an input-selected preset that reassigns a length).
+   */
+  assignments?: ReadonlyArray<Assignment>;
+  /**
+   * name -> every `name = expr` declaration (script scope and local scopes alike), with what the integer-division
+   * rule needs: the scope it sits in, `var`/`varip`, the qualifier and the declared type. Consulted by the emitter's
+   * const-int rule (`ToJsVisitor.isConstIntName`), per scope, unlike `constInits`.
+   */
+  constDecls?: ReadonlyMap<string, ConstIntDecl[]>;
+  /** name -> every `name := expr` (and `name += expr`), with the scope it sits in. See `constDecls`. */
+  constAssigns?: ReadonlyMap<string, ConstIntAssign[]>;
+}
+
+/** A declaration seen by the const-int rule. `scope` is null at script scope. */
+export interface ConstIntDecl {
+  init: any;
+  scope: Span | null;
+  mod: string | undefined;
+  qual: string | undefined;
+  type: string | null;
+}
+
+/** A reassignment seen by the const-int rule. `plain` is `:=`, not a compound operator; `op` is the operator text. */
+export interface ConstIntAssign {
+  op: string;
+  init: any;
+  scope: Span | null;
+  at: number;
+  plain: boolean;
 }
 
 /** Half-open in neither direction: both token indices are inside the scope. */
@@ -214,6 +280,13 @@ function tupleArityOfContents(contents: any[] | null): number | null {
 
   const list = last.arith_exprs?.();
   if (list) return list.arith_expr?.().length ?? null;
+
+  // A body that ENDS with a tuple declaration returns that tuple: TradingView v4 ran
+  // `getBB(pos) => [m, u, l] = bb(close[pos], len, mult)` then `[a, b, c] = getBB(0)`
+  // (errors stream 6333bc9c0b, f0e42fb444, 7159a65898, 5c7dfc38d4).
+  const defs = last.var_defs?.() ?? last.var_def?.()?.var_defs?.();
+  const ids = defs?.ids_array?.()?.id?.();
+  if (ids?.length) return ids.length;
 
   // `local_stmt_content` reaches if_expr through the transparent `arith_expr`
   // wrapper; `global_stmt_content` names it directly.
@@ -308,6 +381,16 @@ function mayReturnTupleBody(node: any): boolean {
   return mayReturnTupleContents(lastContents(node.fun_body_multiline?.()));
 }
 
+/** Does the body end in an `if` or `switch` block (whose value is the function's)? */
+function bodyEndsInConditional(node: any): boolean {
+  const single =
+    node.fun_body_singleline?.()?.local_stmt_singleline?.()?.local_stmt_content?.();
+  const contents = single ?? lastContents(node.fun_body_multiline?.());
+  const last = contents?.[contents.length - 1];
+  if (!last) return false;
+  return !!(last.if_expr?.() ?? last.arith_expr?.()?.if_expr?.() ?? last.switch_expr?.() ?? last.arith_expr?.()?.switch_expr?.());
+}
+
 function tupleArityOfBody(node: any): number | null {
   const single =
     node.fun_body_singleline?.()?.local_stmt_singleline?.()?.local_stmt_content?.();
@@ -379,6 +462,14 @@ function inferredTypeOf(node: any): string | null {
     return textOf(node).startsWith("color.") ? "color" : null;
   }
 
+  // `c ? "a" : "b"`: a string when both branches are provably strings (TradingView: `series string`).
+  if (kind === "Ternary_exprContext") {
+    const branches = node.ternary_expr?.();
+    if (Array.isArray(branches) && branches.length === 2) {
+      return inferredTypeOf(branches[0]) === "string" && inferredTypeOf(branches[1]) === "string" ? "string" : null;
+    }
+  }
+
   // Single-child wrapper rules (arith_expr → ternary_expr → … → atom): descend
   // so the classification survives the chain, exactly as isStaticallyBool does.
   const kids = children(node).filter(c => typeof c?.getChildCount === "function");
@@ -444,21 +535,41 @@ class Collector {
   readonly declared = new Map<string, Declaration>();
   readonly mutated = new Set<string>();
   readonly booleans = new Set<string>();
+  /**
+   * Names some binding gives a value that is not provably bool: a typed `float b`,
+   * a `for b = 0 to 3` counter, a destructured `[b, c] = f()`, a parameter. Pine
+   * lets sibling blocks reuse a name, so one block's `bool b` says nothing about
+   * another's `b`, and such a name is left out of `booleans` (TradingView compiles
+   * both forms; prod-errors 2026-12).
+   */
+  readonly notBool = new Set<string>();
+  /** Every static type a name's declarations give it, anywhere ("?" when not provable). */
+  readonly typesSeen = new Map<string, Set<string>>();
   readonly functions = new Set<string>();
   readonly bound = new Set<string>();
   readonly functionScoped = new Set<string>();
   readonly scopesOf = new Map<string, Array<Span | null>>();
   readonly tupleArity = new Map<string, number>();
   readonly mayReturnTuple = new Set<string>();
+  readonly conditionalTupleFunctions = new Set<string>();
   readonly staticTypes = new Map<string, string>();
   readonly inits = new Map<string, any>();
   readonly constInits = new Map<string, any>();
+  readonly assignments: Assignment[] = [];
+  /** Conditions of the if/switch blocks open here, outermost first. */
+  private condStack: any[] = [];
+  private loopDepth = 0;
+  readonly constDecls = new Map<string, ConstIntDecl[]>();
+  readonly constAssigns = new Map<string, ConstIntAssign[]>();
 
   /** The local scopes currently open, innermost last. */
   private scopeStack: Array<Span | null> = [];
 
   /** Records that `name` is bound in whatever scope is open here. */
+  readonly values = new Set<string>();
+  private inFunctionName = false;
   private record(name: string): void {
+    if (!this.inFunctionName) this.values.add(name);
     const scope = this.scopeStack.length ? this.scopeStack[this.scopeStack.length - 1] : null;
     const list = this.scopesOf.get(name);
     if (list) list.push(scope);
@@ -469,6 +580,22 @@ class Collector {
     if (!node) return;
     const kind = ruleName(node);
 
+    if (kind === "If_exprContext" || kind === "Switch_exprContext" || kind === "Switch_caseContext") {
+      const cond = node.ternary_expr?.();
+      if (cond) this.condStack.push(cond);
+      for (const child of children(node)) this.walk(child);
+      if (cond) this.condStack.pop();
+      return;
+    }
+    if (kind === "For_exprContext" || kind === "While_exprContext" || kind === "For_in_exprContext") {
+      this.loopDepth++;
+      try { this.walkKind(node, kind); } finally { this.loopDepth--; }
+      return;
+    }
+    this.walkKind(node, kind);
+  }
+
+  private walkKind(node: any, kind: string): void {
     if (SCOPE_RULES.has(kind)) {
       this.scopeStack.push(spanOf(node));
       for (const child of children(node)) this.walk(child);
@@ -483,7 +610,9 @@ class Collector {
         if (name) {
           this.functions.add(name);
           this.bound.add(name);
+          this.inFunctionName = true;
           this.record(name);
+          this.inFunctionName = false;
           const arity = tupleArityOfBody(node);
           if (arity !== null) this.tupleArity.set(name, arity);
           if (mayReturnTupleBody(node)) this.mayReturnTuple.add(name);
@@ -510,12 +639,14 @@ class Collector {
         // it, and a method's whole job is to read `self.field`.
         const head = node.fun_head?.();
         const params = head?.fun_param?.()?.map((p: any) => p.id?.()) ?? head?.id?.() ?? [];
+        if (name && params.length > 0 && bodyEndsInConditional(node)) this.conditionalTupleFunctions.add(name);
         for (const p of params) {
           const name = textOf(p);
           if (!name) continue;
           this.bound.add(name);
           this.functionScoped.add(name);
           this.record(name);
+          this.notBool.add(name);
         }
 
         // Walk the body with fnDepth raised so its LOCAL declarations are not
@@ -541,6 +672,15 @@ class Collector {
           }
           if (this.fnDepth > 0) this.functionScoped.add(name);
           // Script scope only — see the note on `booleans` above.
+          const declared = declaredTypeOf(node);
+          // An untyped `x = na` has no type yet: a later `x := true` still makes it a bool.
+          const init = node.arith_expr?.();
+          if (declared ? declared !== "bool" : init?.getText?.() !== "na" && !isStaticallyBool(init, this.booleans)) this.notBool.add(name);
+          if (declared || init?.getText?.() !== "na") {
+            const seen = this.typesSeen.get(name) ?? new Set<string>();
+            seen.add(declared ?? inferredTypeOf(init) ?? "?");
+            this.typesSeen.set(name, seen);
+          }
           if (this.fnDepth === 0 && isStaticallyBool(node.arith_expr?.(), this.booleans)) {
             this.booleans.add(name);
           }
@@ -553,6 +693,17 @@ class Collector {
             const qual = node.type_qual?.()?.getText?.();
             const type = declaredTypeOf(node);
             if ((!qual || qual === "const") && (!type || type === "int" || type === "float")) this.constInits.set(name, node.arith_expr?.());
+          }
+          if (!loopVar && init) {
+            const list = this.constDecls.get(name) ?? [];
+            list.push({
+              init,
+              scope: this.scopeStack.length ? this.scopeStack[this.scopeStack.length - 1] : null,
+              mod: node.decl_mod?.()?.getText?.(),
+              qual: node.type_qual?.()?.getText?.(),
+              type: declared,
+            });
+            this.constDecls.set(name, list);
           }
           if (this.fnDepth === 0 && !this.staticTypes.has(name)) {
             // Declared beats inferred: `float x = 1` is a float, whatever the
@@ -577,6 +728,13 @@ class Collector {
           // A destructured LOCAL, as a `var_def` local is: its name says nothing
           // about the position of a same-named global declared later.
           if (this.fnDepth > 0) this.functionScoped.add(name);
+          this.notBool.add(name);
+          // Its type is the tuple element's, not provable here: a block's
+          // `int p3 = 40` must not make a global `[.., p3] = request.security(..)`
+          // (a bool) read as an int (TradingView compiles `p3 and p4`, 2026-12).
+          const seen = this.typesSeen.get(name) ?? new Set<string>();
+          seen.add("?");
+          this.typesSeen.set(name, seen);
         }
         break;
       }
@@ -605,6 +763,15 @@ class Collector {
       case "Var_assignContext": {
         const name = textOf(node.id?.());
         if (name) {
+          const list = this.constAssigns.get(name) ?? [];
+          list.push({
+            init: node.arith_expr?.(),
+            scope: this.scopeStack.length ? this.scopeStack[this.scopeStack.length - 1] : null,
+            at: node.start?.tokenIndex ?? -1,
+            plain: !node.compound_assign_op?.(),
+            op: node.compound_assign_op?.()?.getText?.() ?? ":=",
+          });
+          this.constAssigns.set(name, list);
           this.bound.add(name);
           if (this.fnDepth > 0) {
             // A function-local ':=' says nothing about a same-named global —
@@ -613,6 +780,10 @@ class Collector {
             break;
           }
           this.mutated.add(name);
+          this.assignments.push({
+            name, value: node.arith_expr?.(), conditions: [...this.condStack],
+            inLoop: this.loopDepth > 0, compound: !!node.compound_assign_op?.(),
+          });
           // A variable assigned a boolean is a boolean from then on.
           if (isStaticallyBool(node.arith_expr?.(), this.booleans)) this.booleans.add(name);
         }
@@ -630,15 +801,22 @@ export function analyseScopes(tree: ParseTree | ParserRuleContext): ScopeInfo {
   return {
     declared: c.declared,
     mutated: c.mutated,
-    booleans: c.booleans,
+    booleans: new Set([...c.booleans].filter(n => !c.notBool.has(n))),
+    fallthroughBooleans: new Set(c.booleans),
+    ambiguousTypes: new Set([...c.typesSeen].filter(([, t]) => t.size > 1).map(([n]) => n)),
     functions: c.functions,
     bound: c.bound,
+    values: c.values,
     functionScoped: c.functionScoped,
     scopesOf: c.scopesOf,
     tupleArity: c.tupleArity,
     mayReturnTuple: c.mayReturnTuple,
+    conditionalTupleFunctions: c.conditionalTupleFunctions,
     staticTypes: c.staticTypes,
     inits: c.inits,
     constInits: c.constInits,
+    assignments: c.assignments,
+    constDecls: c.constDecls,
+    constAssigns: c.constAssigns,
   };
 }

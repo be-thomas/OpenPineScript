@@ -76,14 +76,16 @@ describe("the intrabars of a chart bar", () => {
 describe("ignore_invalid_timeframe", () => {
   // The chart is 60 minutes; "240" is HIGHER than it.
   it("false (the default): the script halts with a runtime error", () => {
-    // The compile step runs the script once, so the error surfaces there.
+    // The compile dry bar no longer fails compile(): the error comes from runHistory.
     const s = new Session();
     s.setChart({ symbol: "BINANCE:BTCUSDT", timeframe: "60" });
     const c = s.compile('//@version=5\nindicator("t")\nc = request.security_lower_tf(syminfo.tickerid, "240", close)\nplot(array.size(c), "n")\n');
-    expect(c.errors).toHaveLength(1);
-    expect(c.errors[0].message).toContain("request.security_lower_tf");
-    expect(c.errors[0].message).toContain("'240'");
-    expect(c.errors[0].message).toContain("'60'");
+    expect(c.errors).toEqual([]);
+    const r: any = s.runHistory(chartBars);
+    expect(r.errors).toHaveLength(1);
+    expect(r.errors[0].message).toContain("request.security_lower_tf");
+    expect(r.errors[0].message).toContain("'240'");
+    expect(r.errors[0].message).toContain("'60'");
   });
 
   it("true: returns na and the script runs on", () => {

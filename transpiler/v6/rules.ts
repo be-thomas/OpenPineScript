@@ -119,6 +119,7 @@ export function isStaticallyNumeric(node: any, scopes: ScopeInfo): boolean {
     // script-scope variable of the same name at this point — and this pass
     // does not track which function it is in. Not provable, so not numeric.
     if (scopes.functionScoped.has(name)) return false;
+    if (scopes.ambiguousTypes?.has(name)) return false;
     if (scopes.bound.has(name)) {
       const t = scopes.staticTypes.get(name);
       return t === "int" || t === "float";
@@ -234,7 +235,18 @@ export const SIMPLE_LENGTH_PARAMS: ReadonlyMap<string, ReadonlyArray<[number, st
   ["ta.rsi", [[1, "length"]]],
   ["ta.atr", [[0, "length"]]],
   ["ta.macd", [[1, "fastlen"], [2, "slowlen"], [3, "siglen"]]],
+  // v6 only (no ta.rci at v5): _probes/r3rev2-2026-12/rci.
+  ["ta.rci", [[1, "length"]]],
 ]);
+
+/**
+ * The "simple" length parameters at a version, by the callee's name there: the table above for v5/v6, and for
+ * v2-v4 only `ema(series, integer)`, the one probed (c1_v2..v4_series).
+ */
+export function simpleLengthParams(version: number, callee: string): ReadonlyArray<[number, string]> | undefined {
+  if (version >= 5) return SIMPLE_LENGTH_PARAMS.get(callee);
+  return version >= 2 && callee === "ema" ? [[1, "length"]] : undefined;
+}
 
 /**
  * Built-in reads that are "series" — they change bar to bar. Used by the
@@ -242,16 +254,94 @@ export const SIMPLE_LENGTH_PARAMS: ReadonlyMap<string, ReadonlyArray<[number, st
  */
 const SERIES_BUILTINS = new Set([
   ...NUMERIC_BUILTINS,
+  "n", // v1-v3's bar_index
 ]);
+
+/**
+ * The script-scope mutables that are "series".
+ *
+ * TradingView qualifies a reassigned variable by everything that decides its
+ * value: its initial value, each value given with `:=`, and the conditions of
+ * the `if`/`switch` blocks around each `:=`. A length picked by an input preset
+ *
+ *     int len = 14
+ *     if preset == "Fast"      // input.string
+ *         len := 10
+ *     x = ta.atr(len)
+ *
+ * stays "simple", and TradingView compiles `ta.atr(len)` (ten published v6
+ * scripts in the parity set, 2026-12). A compound `+=` or a value that
+ * reads the variable itself (`len := len + 1`) stays simple (probes c1_v6_compound, y_c1_v6_selfread); a `:=` inside a loop,
+ * under a series condition or with a series value is series.
+ */
+const seriesMutatedCache = new WeakMap<object, Set<string>>();
+export function seriesMutated(scopes: ScopeInfo): ReadonlySet<string> {
+  const hit = seriesMutatedCache.get(scopes);
+  if (hit) return hit;
+  const assigns = scopes.assignments;
+  // Without the assignment list, every mutable is series (the old rule).
+  if (!assigns) { const all = new Set(scopes.mutated); seriesMutatedCache.set(scopes, all); return all; }
+  const out = new Set<string>();
+  seriesMutatedCache.set(scopes, out);
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const a of assigns) {
+      if (out.has(a.name) || scopes.functionScoped.has(a.name)) continue;
+      const init = scopes.inits.get(a.name);
+      const series = a.inLoop
+        || exprIsSeries(a.value, scopes, out) || (init != null && exprIsSeries(init, scopes, out))
+        || a.conditions.some(c => exprIsSeries(c, scopes, out));
+      if (series) { out.add(a.name); changed = true; }
+    }
+  }
+  return out;
+}
+
+/**
+ * Does `node` read anything "series": a bar-varying built-in, a `ta.*` /
+ * `request.*` call, a series mutable, or a script-scope variable whose
+ * initial value does (followed through the declarations).
+ */
+export function exprIsSeries(node: any, scopes: ScopeInfo, seriesMut: ReadonlySet<string>, seen = new Set<string>()): boolean {
+  let found = false;
+  const walk = (x: any): void => {
+    if (found || !x) return;
+    const k = ruleName(x);
+    if (k === "IdContext") {
+      const name = x.getText();
+      if (scopes.functionScoped.has(name)) return;
+      if (seriesMut.has(name)) { found = true; return; }
+      if (!scopes.bound.has(name) && SERIES_BUILTINS.has(name)) { found = true; return; }
+      const init = scopes.inits.get(name);
+      if (init != null && !seen.has(name)) { seen.add(name); if (exprIsSeries(init, scopes, seriesMut, seen)) { found = true; return; } }
+    }
+    if (k === "Fun_callContext") {
+      const callee = x.id?.()?.getText?.() ?? "";
+      if (callee.startsWith("ta.") || callee.startsWith("request.")) { found = true; return; }
+    }
+    for (const c of kids(x)) walk(c);
+  };
+  walk(node);
+  return found;
+}
+
+/**
+ * Is `node` a "series" value by its own reads or by the declaration of a variable it reads (v1-v3
+ * `sma(close, L)` with `L = n >= 300 ? 0 : 10`).
+ */
+export function isSeriesByDeclaration(node: any, scopes: ScopeInfo): boolean {
+  return exprIsSeries(node, scopes, seriesMutated(scopes));
+}
 
 /**
  * Is `node` provably a "series" value?
  *
  * True when it reads a bar-varying built-in, calls a `ta.*` or `request.*`
- * function, or reads a variable that is reassigned with `:=` — which v6 makes
- * series unconditionally (MG §"Mutable variables are always series").
+ * function, or reads a variable that is reassigned with `:=` in a way that
+ * makes it series (see `seriesMutated`).
  */
 export function isStaticallySeries(node: any, scopes: ScopeInfo): boolean {
+  const sm = seriesMutated(scopes);
   let found = false;
   const walk = (x: any): void => {
     if (found || !x) return;
@@ -259,7 +349,7 @@ export function isStaticallySeries(node: any, scopes: ScopeInfo): boolean {
     if (k === "IdContext") {
       const name = x.getText();
       // `mutated` is script scope; a function's own `len` is not that one.
-      if (scopes.mutated.has(name) && !scopes.functionScoped.has(name)) { found = true; return; }
+      if (sm.has(name) && !scopes.functionScoped.has(name)) { found = true; return; }
       if (!scopes.bound.has(name) && SERIES_BUILTINS.has(name)) { found = true; return; }
     }
     if (k === "Fun_callContext") {
@@ -298,7 +388,7 @@ function declaration(root: any): any | null {
     if (found || !x) return;
     if (ruleName(x) === "Fun_callContext") {
       const name = x.id?.()?.getText?.();
-      if (name === "indicator" || name === "strategy" || name === "library") { found = x; return; }
+      if (name === "indicator" || name === "study" || name === "strategy" || name === "library") { found = x; return; }
     }
     for (const c of kids(x)) walk(c);
   };
@@ -414,11 +504,94 @@ const INDICATOR_OUTPUTS = new Set([
   // Not in TradingView's message, but a log-only indicator loads on the chart
   // (dev-docs/tv-parity/_probes/compile-checks/20261112-040624_BINANCE_BTCUSDT_5m).
   "log.info", "log.warning", "log.error",
+  // An alert()-only indicator loads too (parity set 2026-12: two published v6
+  // scripts whose only output call is alert()).
+  "alert",
 ]);
 
+/**
+ * Does the script display something: an output call in the global scope, or in a user function or
+ * method the global scope reaches. TradingView rejects an indicator whose drawings are all inside
+ * functions it never calls (capture 4a01192aee: line.new/label.new/box.new only in uncalled helpers).
+ * An `import` counts without looking inside the library (see `hasImport`).
+ */
 export function hasIndicatorOutput(root: any): boolean {
-  for (const name of callsIn(root)) if (INDICATOR_OUTPUTS.has(name)) return true;
+  const aliases = importAliases(root);
+  const bodies = new Map<string, Set<string>>();
+  const globalCalls = new Set<string>();
+  // Calls by name, method calls on a call's result included (`array.get(a, i).process(...)`).
+  const collect = (x: any, out: Set<string>): void => {
+    if (!x) return;
+    const k = ruleName(x);
+    if (k === "Fun_callContext" || (k === "Call_suffixContext" && x.LPAR?.())) {
+      const n = x.id?.()?.getText?.(); if (n) out.add(n);
+    }
+    const n = x.getChildCount?.() ?? 0;
+    for (let i = 0; i < n; i++) collect(x.getChild(i), out);
+  };
+  const walk = (x: any): void => {
+    if (!x) return;
+    const k = ruleName(x);
+    if (k === "Fun_def_singlelineContext" || k === "Fun_def_multilineContext") {
+      const name = x.id?.()?.getText?.();
+      if (name) { const b = bodies.get(name) ?? new Set<string>(); collect(x, b); bodies.set(name, b); }
+      return;
+    }
+    if (k === "Fun_callContext" || (k === "Call_suffixContext" && x.LPAR?.())) {
+      const n = x.id?.()?.getText?.(); if (n) globalCalls.add(n);
+    }
+    const n = x.getChildCount?.() ?? 0;
+    for (let i = 0; i < n; i++) walk(x.getChild(i));
+  };
+  walk(root);
+  const lastSeg = (n: string) => n.slice(n.lastIndexOf(".") + 1);
+  const seen = new Set<string>();
+  const queue = [...globalCalls];
+  while (queue.length) {
+    const n = queue.pop()!;
+    if (INDICATOR_OUTPUTS.has(n)) return true;
+    // A call into an imported library, or a method call on a value declared with one of its types, may draw.
+    if (aliases.has(n.split(".")[0])) return true;
+    for (const fn of [n, lastSeg(n)]) {
+      if (seen.has(fn) || !bodies.has(fn)) continue;
+      seen.add(fn);
+      queue.push(...bodies.get(fn)!);
+    }
+  }
   return false;
+}
+
+/**
+ * The names through which the script reaches an imported library: each import's alias, and each variable
+ * declared with a type of the form `alias.T`. A library can draw for the script (TradingView/ZigZag's `update()`
+ * draws the lines and labels), but TradingView counts only a CALL into it: a bare `import` is no output
+ * (probes c2_v5/v6_import_only refused; y_c2_v6_import_called accepted; three published scripts call the library).
+ * The library's body is not visible here.
+ */
+function importAliases(root: any): Set<string> {
+  const aliases = new Set<string>();
+  const imports: any[] = [];
+  const decls: any[] = [];
+  const walk = (x: any): void => {
+    if (!x) return;
+    const k = ruleName(x);
+    if (k === "Import_stmtContext") imports.push(x);
+    else if (k === "Var_defContext") decls.push(x);
+    for (const c of kids(x)) walk(c);
+  };
+  walk(root);
+  for (const i of imports) {
+    const path: string = i.import_path?.()?.getText?.() ?? "";
+    const alias = i.id?.()?.getText?.() ?? path.split("/")[1];
+    if (alias) aliases.add(alias);
+  }
+  if (!aliases.size) return aliases;
+  for (const d of decls) {
+    const type: string = (d.field_type?.() ?? d.type_name?.())?.getText?.() ?? "";
+    const head = type.split(".")[0].replace(/[<\[].*$/, "");
+    if (type.includes(".") && aliases.has(head)) aliases.add(d.id().getText());
+  }
+  return aliases;
 }
 
 const COLOR_CONSTANTS = new Set([

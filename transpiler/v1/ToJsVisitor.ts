@@ -25,10 +25,12 @@
  * docs/common/ARCHITECTURE.md ("Design rules") for the rationale.
  */
 
+import { seriesMutated, isSeriesByDeclaration, simpleLengthParams, unwrap, ruleName } from "../v6/rules";
 import { AbstractParseTreeVisitor } from "antlr4ng";
 import type { TerminalNode, ParserRuleContext, ParseTree } from "antlr4ng";
 import * as common from "../../utils/v2/common";
 import type { PineVersion } from "../common/version";
+import { SlicePlan } from "../common/passes/SliceAnalysis";
 import {
   Pine_scriptContext,
   StmtContext,
@@ -78,7 +80,7 @@ import {
 import type { StdlibEntry } from "../../runtime/v1/stdlib/metadata";
 import { BASE_REGISTRY, REGISTRY, UNIMPLEMENTED_BUILTINS } from "../../runtime/v1/stdlib";
 import { ScopeInfo, analyseScopes } from "../common/passes/ScopeAnalysis";
-import { constFold } from "../common/passes/TypeRules";
+import { constFold, isProvablyFloat } from "../common/passes/TypeRules";
 
 /**
  * Anything carrying a source position. Structural rather than
@@ -120,6 +122,19 @@ export const RUNTIME_GLOBALS: ReadonlySet<string> = new Set([
   "open", "high", "low", "close", "volume", "n", "bar_index",
 ]);
 
+/**
+ * The built-ins a v4+ function parameter of the same name does not hide when the call's argument for it is const: a bare
+ * read inside the body is the built-in (TradingView, vprobe-final1-2026-12 pr, pk, pt: `f(hour) => hour` gives the bar's
+ * hour for `f(7)` and 7 for `f(input(7))`). `last_bar_index` and `na` read through from v5.
+ */
+const READ_THROUGH_V4: ReadonlySet<string> = new Set([
+  "hour", "minute", "second", "dayofweek", "dayofmonth", "weekofyear", "year", "month",
+  "close", "open", "high", "low", "volume", "time", "time_close", "bar_index", "hl2", "hlc3", "ohlc4", "timenow",
+]);
+const READ_THROUGH_V5: ReadonlySet<string> = new Set([...READ_THROUGH_V4, "last_bar_index", "na"]);
+function readThroughNames(version: number): ReadonlySet<string> | null {
+  return version < 4 ? null : version === 4 ? READ_THROUGH_V4 : READ_THROUGH_V5;
+}
 
 /**
  * Is `node` a parse-tree node of the named rule?
@@ -149,20 +164,46 @@ export function isRule(node: unknown, ruleContextName: string): boolean {
  * Without this the literal would reach the emitter with a real newline in it and
  * produce JavaScript that does not parse.
  */
-export function unwrapString(text: string): string {
-  return text.replace(/\r?\n[ \t]*|\r[ \t]*/g, " ");
+export function unwrapString(text: string, version: PineVersion = 5): string {
+  // The whole run of line breaks and indentation is ONE space (v2: nothing), however many blank lines it holds
+  // (TradingView titles "A\n\n - B" -> "A - B", v2 "A- B"; vprobe-errorsAB-2026-12).
+  // A literal TAB typed inside a string is four spaces: `str.length("a<TAB>b")` is 6 on TradingView
+  // (vprobe-drawings-2026-12 esc_v4 plot `tab`, escctl_v6). The escape `\t` is untouched.
+  const folded = text.replace(/(?:(?:\r\n|\r|\n)[ \t]*)+/g, version === 2 ? "" : " ").replace(/\t/g, "    ");
+  return version < 4 ? rawString(folded) : keepPineEscapes(folded);
+}
+
+/**
+ * v1-v3 strings have no escape processing at all: the backslash stays, so
+ * `"\u2014"` is the six characters `\u2014` and `"\q"` is `\q`
+ * (TradingView probe vprobe-drawings-2026-12 esc_v1..v3, escctl2_v1..v3).
+ * Re-emitted as a JSON string so JavaScript reads every character literally.
+ */
+function rawString(text: string): string {
+  return JSON.stringify(text.slice(1, -1));
+}
+
+/**
+ * From v4 the only escapes are `\n \t \\ \" \'`; every other `\c` is the bare
+ * letter `c`: `"\u2014"` is `u2014`, `"\b"` is `b`, `"\0"` is `0`
+ * (TradingView probes drawings-2026-12/unicode-escape and
+ * vprobe-drawings-2026-12 esc_v5/v6, escctl_v6, escoct_v6). JavaScript would
+ * read `\u`, `\x`, `\b`, `\0` and the rest as escapes, so the backslash is
+ * dropped. A backslash is consumed together with the character after it, so
+ * `\\u` stays a backslash followed by `u`.
+ */
+export function keepPineEscapes(text: string): string {
+  return text.replace(/\\([\s\S])/g, (pair, next: string) => ("nt\\\"'".includes(next) ? pair : next));
 }
 
 /**
  * Is `node` provably a constant INT — an integer literal, or `+ - * / %` of
  * integer literals, possibly signed and parenthesised?
  *
- * Literals only, deliberately. A name declared `x = 5` or `const int x = 5` is
- * also "const int" in Pine's qualifier system, but the probe that settled the
- * rule covered literals, and a wrong guess here silently changes a v5 result.
- * Names wait for evidence.
+ * Names count when `constName` says so (`isConstIntName`: aliases, local names,
+ * `var` and reassigned names follow TradingView's per-version rules).
  */
-function isConstIntLiteral(node: any): boolean {
+export function isConstIntLiteral(node: any, constName?: (id: any) => boolean): boolean {
   const kids = (n: any): any[] =>
     Array.from({ length: n?.getChildCount?.() ?? 0 }, (_, i) => n.getChild(i));
   const rules = (n: any): any[] => kids(n).filter(c => !c.symbol && typeof c.getChildCount === "function");
@@ -172,16 +213,57 @@ function isConstIntLiteral(node: any): boolean {
   for (;;) {
     const k = kind(n);
     if (k === "Num_literalContext") return !!n.INT_LITERAL?.();
+    // A script-scope name bound once to a const int and never reassigned is a const int too: TradingView probes
+    // dev-docs/tv-parity/_probes/plots-2026-12/intdiv{2,4,5}: `n = 89`, `n / 2` plots 44 at v2, v4 and v5
+    // (input.int(89) / 2 and a series 89 / 2 plot 44.5).
+    if (k === "IdContext") return !!constName?.(n);
     if (k === "AtomContext" && n.arith_expr?.()) { n = n.arith_expr(); continue; }
     if (k === "Unary_exprContext" && !n.NOT?.()) { n = n.sqbr_expr(); continue; }
-    if (k === "Add_exprContext" && n.mult_expr().length > 1) return n.mult_expr().every(isConstIntLiteral);
-    if (k === "Mult_exprContext" && n.unary_expr().length > 1) return n.unary_expr().every(isConstIntLiteral);
+    // A literal condition picks its branch at compile time: `true ? 89 : 90` is a const int when both branches are
+    // (probes vprobe-plots-2026-12 intrule-v1..v5, `t = true ? 89 : 90` divides as an int; `close > 0 ? 89 : 89` does not).
+    if (k === "Ternary_exprContext" && n.COND?.()) {
+      const cond = n.or_expr().getText();
+      if (cond !== "true" && cond !== "false") return false;
+      return isConstIntLiteral(n.ternary_expr(0), constName) && isConstIntLiteral(n.ternary_expr(1), constName);
+    }
+    if (k === "Add_exprContext" && n.mult_expr().length > 1) return n.mult_expr().every((m: any) => isConstIntLiteral(m, constName));
+    if (k === "Mult_exprContext" && n.unary_expr().length > 1) return n.unary_expr().every((m: any) => isConstIntLiteral(m, constName));
     if (k === "Sqbr_exprContext" && n.arith_expr?.(0)) return false;
     const r = rules(n);
     if (r.length === 1 && kids(n).length === 1) { n = r[0]; continue; }
     return false;
   }
 }
+
+/** `strategy()` arguments TradingView's compiler refuses before v4 (captures vprobe-errorsCD-2026-12/b4-out). */
+const V1_V3_NO_STRATEGY_ARGS: ReadonlySet<string> = new Set([
+  "process_orders_on_close", "margin_long", "margin_short", "close_entries_rule", "risk_free_rate",
+  "use_bar_magnifier", "fill_orders_on_standard_ohlc", "max_lines_count", "max_labels_count", "format",
+]);
+/** ...and at v4: only what came with v5. */
+const V4_NO_STRATEGY_ARGS: ReadonlySet<string> = new Set(["risk_free_rate", "use_bar_magnifier", "fill_orders_on_standard_ohlc"]);
+/** A signed number, bool, string or colour literal that `isConstIntLiteral` does not take (`89.0`, `true`, `"a"`). */
+function isPlainLiteral(node: any): boolean {
+  return /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$|^(?:true|false)$|^"[^"]*"$|^'[^']*'$|^#[0-9A-Fa-f]{6,8}$/.test(String(node?.getText?.() ?? ""));
+}
+
+/** An expression node reduced through its single-child wrappers to the atom's id, else the node itself. */
+function unwrapAtom(node: any): any {
+  let n = node;
+  for (;;) {
+    if (isRule(n, "AtomContext") && n.id?.()) return n.id();
+    if (isRule(n, "AtomContext") && n.arith_expr?.()) { n = n.arith_expr(); continue; }
+    const count = n?.getChildCount?.() ?? 0;
+    if (count !== 1 || n.getChild(0)?.symbol) return n;
+    n = n.getChild(0);
+  }
+}
+
+/** What a ternary operand is, where provable (see `ternaryArg`). */
+type TernaryArg = { t: "string" | "number" | "na" | "bool"; q: "literal" | "const" | "input" | "series"; n?: "int" | "float" };
+
+/** What `+` can tell about an operand (see `classifyOperand`). */
+type PlusOperand = { t: "string" | "number" | "na"; q: string; n?: "int" | "float"; fn?: boolean };
 
 export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   /**
@@ -281,6 +363,20 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   protected suppressBlockReturn = 0;
 
   /**
+   * The statement-`if`s that are the value of a loop: the last statement of a loop body, and the last
+   * statement of each of their blocks. A loop's value is its last iteration's last statement, and an `if`
+   * with no branch taken is `na` (`false` for a bool), not the value of an earlier iteration
+   * (TradingView, v2 to v6: probes vprobe-trades-2026-12/loopif, 2316/2316 bars each).
+   */
+  protected valuedIfs = new Set<any>();
+  /** The `if` chain being emitted is in `valuedIfs`: its blocks hand their value to the loop. */
+  protected valuedChain = false;
+  /** The next statement list is a block of a valued chain (consumed by `emitLocalStmtsList`). */
+  protected valuedBlockNext = false;
+  /** Marks a `return` that is a loop's value; `captureLoopResult` turns it into the loop's `_res` assignment. */
+  protected static readonly LOOP_VALUE = "/*@loopvalue*/";
+
+  /**
    * The version this emitter implements. Subclasses override it, and every
    * diagnostic is stamped with it, so an inherited guard reports the version
    * that actually rejected the code rather than the one that wrote the check.
@@ -343,7 +439,7 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
    * there.
    */
   protected scopes: ScopeInfo = {
-    declared: new Map(), mutated: new Set(), booleans: new Set(),
+    declared: new Map(), mutated: new Set(), booleans: new Set(), fallthroughBooleans: new Set(),
     functions: new Set(), bound: new Set(), functionScoped: new Set(),
     scopesOf: new Map(), tupleArity: new Map(), mayReturnTuple: new Set(),
     staticTypes: new Map(), inits: new Map(),
@@ -400,7 +496,93 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
    * (dev-docs/tv-parity/_probes/corpus98/p8_v{1..5}_eq_na, BINANCE:BTCUSDT 1h,
    * 2026-11-14). v6 refuses the comparison at compile time; see V6ToJsVisitor.
    */
-  protected enforceNaComparison(_ctx: Eq_exprContext): void {}
+  protected enforceNaComparison(ctx: Eq_exprContext): void {
+    if (this.version > 3) return;
+    // v1 to v3 refuse a string against `na` (TradingView, vprobe-tradesfix-2026-12/b2r strna_b, v1 to v3).
+    const parts = ctx.cmp_expr();
+    for (let i = 1; i < parts.length; i++) {
+      const left = parts[i - 1], right = parts[i];
+      const op = this.operatorBefore(ctx as any, i);
+      const [other, naFirst] = right.getText() === "na" ? [left, false] : left.getText() === "na" ? [right, true] : [null, false];
+      if (!other || !this.isStringTyped(other)) continue;
+      const v = this.version;
+      const kind = this.isStringLiteral(other) ? (v === 3 ? "literal string" : "literal__string") : (v === 3 ? "const string" : "string");
+      const given = naFirst ? `na, ${kind}` : `${kind}, na`;
+      const overloads = v === 3
+        ? `==(string, string) => bool; ==(float, float) => bool; ==(bool, bool) => bool; ==(const string, const string) => const bool; ==(const float, const float) => const bool; ==(const bool, const bool) => const bool; ==(series[color], series[color]) => series[bool]; ==(series[bool], series[bool]) => series[bool]; ==(series[integer], series[integer]) => series[bool]; ==(series, series) => series[bool]`
+        : `==(string, string) => bool; ==(float, float) => bool; ==(bool, bool) => bool; ==(series__color, series__color) => series__bool; ==(series__bool, series__bool) => series__bool; ==(series__integer, series__integer) => series__bool; ==(series, series) => series__bool`;
+      throw this.err(ctx, `${v === 1 ? "Error: " : ""}Cannot call \`operator ${op}\` with arguments (${given}); available overloads: ${op === "==" ? overloads : overloads.replaceAll("==(", "!=(")}`);
+    }
+  }
+
+  /** A string literal, or a script variable that only ever holds one (v1 to v3 have no type keywords). */
+  protected isStringTyped(node: any): boolean {
+    if (this.isStringLiteral(node)) return true;
+    const text = node?.getText?.() ?? "";
+    // One declaring scope only: the same name declared in two blocks may be a string in one and a number in the other.
+    return /^[A-Za-z_]\w*$/.test(text) && this.scopes.staticTypes.get(text) === "string" && !this.scopes.functionScoped.has(text)
+      && (this.scopes.scopesOf.get(text)?.length ?? 1) <= 1;
+  }
+
+  /**
+   * v1-v3 only: a compile-time-constant string is either "cat" (built with `+` from constant strings) or "plain" (a
+   * literal), else null. TradingView refuses `==` between a cat and a plain constant whatever the values (`"x" + "a" == "xa"`
+   * is false, `!=` true); two of one kind, or anything not constant, compare by value (vprobe-final4-2026-12 r1, r1fix, r2).
+   * A name counts only when it is declared once at script scope, never reassigned, not a parameter, and its initialiser is
+   * constant (aliases chain); a ternary / `iff` with a literal bool condition takes the chosen branch's kind. Unprobed
+   * shapes (numeric or `na` conditions, function-local declarations) return null, i.e. today's value comparison.
+   */
+  protected constStrKind(node: any, depth = 0): "cat" | "plain" | null {
+    if (!node || depth > 12) return null;
+    const n = unwrap(node);
+    const kind = ruleName(n);
+    if (this.isStringLiteral(n)) return "plain";
+    if (kind === "Add_exprContext") {
+      if (n.mult_expr().length < 2 || this.hasOperatorOtherThan(n, "+")) return null;
+      return n.mult_expr().every((m: any) => this.constStrKind(m, depth + 1) !== null) ? "cat" : null;
+    }
+    if (kind === "IdContext") {
+      const init = this.onceBoundInit(n.getText());
+      return init ? this.constStrKind(init, depth + 1) : null;
+    }
+    if (kind === "Ternary_exprContext" && n.COND?.()) {
+      const c = this.constBoolValue(n.or_expr(), depth + 1);
+      return c === null ? null : this.constStrKind(n.ternary_expr(c ? 0 : 1), depth + 1);
+    }
+    if (kind === "Fun_callContext" && n.id?.()?.getText?.() === "iff" && !n.call_suffix?.()?.length) {
+      if (this.userFunctions.has("iff") || this.scopes.functions.has("iff") || this.methodNames.has("iff")) return null;
+      const aa = n.fun_actual_args?.();
+      if (aa?.kw_args()?.kw_arg()?.length || !aa?.pos_args()) return null;
+      const pos: any[] = this.positionalArgs(aa.pos_args()!);
+      if (pos.length !== 3) return null;
+      const c = this.constBoolValue(pos[0], depth + 1);
+      return c === null ? null : this.constStrKind(pos[c ? 1 : 2], depth + 1);
+    }
+    return null;
+  }
+
+  /** `true` / `false`, or a name bound once (see `onceBoundInit`) to one; else null. */
+  private constBoolValue(node: any, depth: number): boolean | null {
+    if (!node || depth > 12) return null;
+    const n = unwrap(node);
+    const text: string = n.getText?.() ?? "";
+    if (text === "true") return true;
+    if (text === "false") return false;
+    if (ruleName(n) !== "IdContext") return null;
+    const init = this.onceBoundInit(text);
+    return init ? this.constBoolValue(init, depth + 1) : null;
+  }
+
+  /** The initialiser of a script-scope name declared once (no `var`, type or qualifier), never reassigned, not a parameter. */
+  private onceBoundInit(name: string): any | null {
+    if (!/^[A-Za-z_]\w*$/.test(name) || this.scopes.mutated.has(name) || this.scopes.functionScoped.has(name)) return null;
+    if (this.fnParams.length && this.fnParams[this.fnParams.length - 1].has(name)) return null;
+    if (this.scopes.constAssigns?.get(name)?.length) return null;
+    const decls = this.scopes.constDecls?.get(name) ?? [];
+    if (decls.length !== 1 || decls[0].scope !== null || decls[0].mod || decls[0].qual || decls[0].type) return null;
+    if ((this.scopes.scopesOf.get(name)?.length ?? 1) > 1) return null;
+    return decls[0].init;
+  }
 
   /** User-defined functions cannot recurse — reject direct self-reference. */
   protected enforceNoRecursion(name: string, body: ParseTree, ctx: SourceLocated): void {
@@ -426,6 +608,23 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     if (arg?.getText?.().replace(/[()]/g, "") === "strategy.direction.all") {
       throw this.err(ctx, `Invalid argument 'direction' in '${name}' call. Possible values: [strategy.long, strategy.short]`);
     }
+  }
+
+  /**
+   * v5/v6: a literal negative `qty` in `strategy.entry` / `strategy.order` is a COMPILE error at the literal
+   * (v1-v4 and any computed negative are the runtime RE10024; probes vprobe-errorsE-2026-12).
+   */
+  protected enforceNegativeQty(name: string, ctx: Fun_callContext): void {
+    const aa = ctx.fun_actual_args?.();
+    const pos = aa?.pos_args();
+    const kw = aa?.kw_args()?.kw_arg().find((a: any) => a.id().getText() === "qty");
+    const arg: any = kw ? kw.arith_expr() : pos ? this.positionalArgs(pos)[2] : undefined;
+    const n = arg && unwrap(arg);
+    if (!n || ruleName(n) !== "Unary_exprContext" || !n.MINUS?.()) return;
+    if (ruleName(unwrap(n.sqbr_expr())) !== "Num_literalContext") return;
+    throw this.err(n, this.version === 6
+      ? `The "${name}()" function cannot have a negative "qty" value. Use a positive value in the function call.(CE10039)`
+      : `The \`${name}()\` function cannot have a negative \`qty\` value. Use a positive value in the function call.`);
   }
 
   /**
@@ -543,6 +742,13 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   }
 
   // --- Entry Point ---
+  /**
+   * Emitted names of the variables the script subscripts with `[]`. Declared to the runtime
+   * (`ctx.declareHistoryReads`) so a series of arrays, maps or matrices nothing reads the history of does not
+   * keep every bar's object alive (`a = array.new_float(100000, 0)` on every bar ran the heap out).
+   */
+  protected historyReads = new Set<string>();
+
   visitPine_script(ctx: Pine_scriptContext): string {
     // Determine the script kind from its study()/strategy() directive up front,
     // so strategy.* enforcement is independent of statement visit order.
@@ -551,23 +757,56 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     // emitted in the function namespace even when it appears above the
     // definition. See funcName().
     this.userFunctions = this.collectFunctionNames(ctx);
+    this.scriptTree = ctx;
+    this.collectUserCallDerived(ctx);
+    this.collectFunctionDefs(ctx);
     this.hoisted = this.collectForwardReferenced(ctx);
     // Whole-script scope facts. v1 has no ':=' to check, but it does need to
     // know what the script binds before rejecting a read of something it does
     // not — and `Undeclared identifier` has to fire identically at v1 and v2,
     // which TradingView states are the same language.
     this.scopes = analyseScopes(ctx as any);
+    if (this.version <= 5) this.enforceRequestLimit(ctx);
     this.securityFunctions = this.collectSecurityFunctions(ctx);
-    this.lazySecurityParams = this.collectLazySecurityParams(ctx);
+    this.unusedSecurityCalls = this.collectUnusedSecurityCalls(ctx);
     this.inputGlobals = new Map();
     this.inlinableGlobals = this.collectInlinableGlobals(ctx);
+    this.inlinableLocals = this.collectInlinableLocals(ctx);
+    this.lazySecurityParams = this.collectLazySecurityParams(ctx);
     this.collectContextState(ctx);
+    this.slicePlan = this.planSlices(ctx);
+    this.siteSlices = [];
+    this.siteSliceKeys = [];
+    this.siteMarkOnly = [];
+    this.siteKeyTexts = [];
+    this.siteClosed = new Map();
+    this.siteSliceIndex = new Map();
+    this.sliceBroken = false;
 
     // `import` statements first, wherever they are written: a function above the
     // import may call into the library (TradingView compiles and runs a v5 script
     // whose `import … as ROI` follows the functions calling `ROI.f()`). Imports
     // exist from v5; earlier grammars have no `import_stmt`, so nothing moves.
     const all = ctx.stmt();
+    // v1-v3 have no type qualifiers or type keywords: `const cu = 89` reads as the name `const` and then `cu = 89`,
+    // and TradingView refuses it with a text per version (vprobe-plots3-2026-12 ce/b1_*, b2_*, b3_*): v3 "syntax error
+    // at input '<tok>'", v2 "no viable alternative at input '<tok>'", v1 "Script could not be translated from: |B|<line>|E|".
+    const leading = new Set(["const", "simple", "series", "int", "float", "bool", "string", "color"]);
+    all.forEach((st: any, i: number) => {
+      const next = all[i + 1] as any;
+      if (!next || !leading.has(st.getText())) return;
+      if (next.start?.line !== st.start?.line) return;
+      const tok = next.start.text;
+      if (this.version === 1) {
+        const stream = st.start.tokenSource?.inputStream ?? st.start.inputStream;
+        let last = next;
+        for (let j = i + 2; j < all.length && (all[j] as any).start?.line === st.start.line; j++) last = all[j];
+        const line = stream.getTextFromRange(st.start.start, last.stop.stop);
+        throw this.err(next, `Script could not be translated from: |B|${line}|E|`);
+      }
+      const phrase = this.version === 2 ? "no viable alternative" : "syntax error";
+      throw this.err(next, `${phrase} at input '${tok}'`);
+    });
     const isImport = (s: any): boolean => Boolean(s.import_stmt?.());
     const ordered = [...all.filter(isImport), ...all.filter((s) => !isImport(s))];
     const stmts = ordered.map((s) => {
@@ -579,11 +818,72 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
         return this.globalPrelude.length ? [...this.globalPrelude, js].join("\n") : js;
       } finally { this.globalPrelude = null; }
     }).filter(Boolean);
-    const body = stmts.join("\n");
+    const declare = stmts.length === 0 ? "" : `ctx.declareHistoryReads(${JSON.stringify([...this.historyReads].sort())});\n`;
+    let body = declare + stmts.join("\n");
+    // Which statements each requested-context run executes (see `planSlices`). A script whose statements could not
+    // all be guarded declares none, and every run is the whole script.
+    if (this.siteSlices.length && this.slicePlan && !this.sliceBroken) {
+      const { sym, tf, both } = this.slicePlan.conditional();
+      body = `ctx.declareSlices(${this.slicePlan.count}, () => (${JSON.stringify({ sites: this.siteSlices, keys: this.siteSliceKeys, sym, tf, both, ...(this.siteMarkOnly.length ? { markOnly: this.siteMarkOnly } : {}) })}));\n${body}`;
+    }
+    if (this.staticRequestSites.length) body = `ctx.declareRequestSites([${this.staticRequestSites.join(", ")}]);\n${body}`;
+    if (this.constArgSites.size) {
+      const rows = [...this.constArgSites].map(([id, flag]) => `[${id}, ${flag}]`).join(", ");
+      body = `ctx.noteConstCalls([${rows}]);\n${body}`;
+    }
+    if (this.floatYRsiSites.length) body = `ctx.noteFloatYRsi([${this.floatYRsiSites.join(", ")}]);\n${body}`;
+
+    if (this.paramConstSites.size) {
+      const rows = [...this.paramConstSites].map(([id, r]) => `[${id}, ${r.mask}, ${JSON.stringify(r.deps)}]`).join(", ");
+      body = `ctx.noteParamConst([${rows}]);\n${body}`;
+    }
 
     if (this.hoisted.size === 0) return body;
     const names = [...this.hoisted].map(n => `${this.PREFIX}${n}`).sort().join(", ");
     return `let ${names};\n${body}`;
+  }
+
+  /**
+   * v1-v5 refuse a script with more than 40 distinct `security()` / `request.*()` requests at COMPILE time
+   * (TradingView: "Script requests too many securities: 41. The limit is 40", v4 with a final period, at line 1
+   * col 1; probes vprobe-errorsE-2026-12). TradingView drops a request whose value is never used, so a call
+   * that is the whole initialiser of a variable nothing reads does not count. (v6's runtime RE10137 cap is
+   * deliberately not enforced: its message ties the limit to the user's plan, and plan restrictions are not copied.)
+   */
+  protected enforceRequestLimit(root: any): void {
+    const MAX = 40;
+    const reads = new Map<string, number>();
+    const calls: { key: string; boundTo?: string }[] = [];
+    const walk = (n: any): void => {
+      if (!n) return;
+      if (isRule(n, "IdContext")) {
+        const t = n.getText();
+        reads.set(t, (reads.get(t) ?? 0) + 1);
+      }
+      if (isRule(n, "Fun_callContext")) {
+        const name = n.id().getText();
+        if ((name === "security" || name.startsWith("request.")) && !this.userFunctions.has(name)) {
+          const args = n.fun_actual_args?.()?.getText?.() ?? "";
+          const parent = n.parent;
+          let boundTo: string | undefined;
+          let up: any = parent;
+          while (up && up.getChildCount?.() === 1) up = up.parent;
+          if (isRule(up, "Var_defContext") && up.arith_expr?.()?.getText?.() === n.getText()) boundTo = up.id().getText();
+          calls.push({ key: `${name}|${args}`, boundTo });
+        }
+      }
+      const count = n.getChildCount?.() ?? 0;
+      for (let i = 0; i < count; i++) walk(n.getChild(i));
+    };
+    walk(root);
+    const distinct = new Set<string>();
+    for (const c of calls) {
+      // The declaration's own id is one read of the name.
+      if (c.boundTo !== undefined && (reads.get(c.boundTo) ?? 0) <= 1) continue;
+      distinct.add(c.key);
+    }
+    if (distinct.size > MAX)
+      throw this.err(root, `Script requests too many securities: ${distinct.size}. The limit is ${MAX}${this.version === 4 ? "." : ""}`);
   }
 
   /**
@@ -697,7 +997,7 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   }
 
   visitGlobal_stmt_content(ctx: Global_stmt_contentContext): string {
-    const result = this.visitContent(ctx);
+    const result = this.guardSlice(ctx, this.visitContent(ctx));
     return result + ";"; 
   }
 
@@ -751,7 +1051,15 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   visitFun_def_singleline(ctx: Fun_def_singlelineContext): string {
     const outerLazy = this.currentLazyParams;
     this.currentLazyParams = this.lazySecurityParams.get(ctx.id().getText()) ?? null;
-    try { return this.emitFun_def_singleline(ctx); } finally { this.currentLazyParams = outerLazy; }
+    const outerLocals = this.currentInlinableLocals, outerState = this.currentStateLocals, outerMut = this.currentMutatedLocals;
+    this.currentInlinableLocals = this.inlinableLocals.get(ctx.id().getText()) ?? null;
+    this.currentStateLocals = this.stateLocals.get(ctx.id().getText()) ?? null;
+    this.currentMutatedLocals = this.mutatedLocals.get(ctx.id().getText()) ?? null;
+    try { return this.emitFun_def_singleline(ctx); }
+    finally {
+      this.currentLazyParams = outerLazy; this.currentInlinableLocals = outerLocals;
+      this.currentStateLocals = outerState; this.currentMutatedLocals = outerMut;
+    }
   }
 
   protected emitFun_def_singleline(ctx: Fun_def_singlelineContext): string {
@@ -778,7 +1086,7 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     let body: string;
     let prologue: string;
     try {
-      body = this.singleLineBody(ctx.fun_body_singleline().local_stmt_singleline());
+      body = this.withUntypedParams(ctx.fun_head(), () => this.singleLineBody(ctx.fun_body_singleline().local_stmt_singleline()));
       prologue = this.outerReadsPrologue();
     }
     finally { this.fnDepth--; this.fnScope.pop(); this.outerReads = null; }   // a guard deeper in the body throws
@@ -788,7 +1096,15 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   visitFun_def_multiline(ctx: Fun_def_multilineContext): string {
     const outerLazy = this.currentLazyParams;
     this.currentLazyParams = this.lazySecurityParams.get(ctx.id().getText()) ?? null;
-    try { return this.emitFun_def_multiline(ctx); } finally { this.currentLazyParams = outerLazy; }
+    const outerLocals = this.currentInlinableLocals, outerState = this.currentStateLocals, outerMut = this.currentMutatedLocals;
+    this.currentInlinableLocals = this.inlinableLocals.get(ctx.id().getText()) ?? null;
+    this.currentStateLocals = this.stateLocals.get(ctx.id().getText()) ?? null;
+    this.currentMutatedLocals = this.mutatedLocals.get(ctx.id().getText()) ?? null;
+    try { return this.emitFun_def_multiline(ctx); }
+    finally {
+      this.currentLazyParams = outerLazy; this.currentInlinableLocals = outerLocals;
+      this.currentStateLocals = outerState; this.currentMutatedLocals = outerMut;
+    }
   }
 
   protected emitFun_def_multiline(ctx: Fun_def_multilineContext): string {
@@ -806,14 +1122,75 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     this.fnDepth++;
     this.fnScope.push(name);
     this.outerReads = new Map();
+    const outerHoisted = this.fnHoisted;
+    this.fnHoisted = this.forwardReferencedLocals(ctx, stmts);
     let body: string;
     try {
-      body = this.visit(ctx.fun_body_multiline());
-      const prologue = this.outerReadsPrologue();
+      body = this.withUntypedParams(ctx.fun_head(), () => this.visit(ctx.fun_body_multiline()));
+      let prologue = this.outerReadsPrologue();
+      if (this.fnHoisted.size) prologue = `let ${[...this.fnHoisted].map((n) => `${this.PREFIX}${n}`).sort().join(", ")};\n${prologue}`;
       if (prologue) body = body.replace(/^\{\n/, `{\n${prologue}`);
     }
-    finally { this.fnDepth--; this.fnScope.pop(); this.outerReads = null; }   // a guard deeper in the body throws
+    finally { this.fnDepth--; this.fnScope.pop(); this.outerReads = null; this.fnHoisted = outerHoisted; }   // a guard deeper in the body throws
     return `function ${name}${params} ${body}${this.paramNamesAssignment(name, ctx.fun_head())}`;
+  }
+
+  /**
+   * The function body's own top-level variables READ above the line that declares them (v1 and v2; v3 refuses the
+   * read as an undeclared identifier). The read is that variable's previous bar in the call, as at script scope
+   * (`hoisted`): TradingView probe fx1-2026-12/e4 e4-fwd-v1/v2, `a = nz(b[1]) + 1` above `b = a > 5 ? 0 : a`
+   * in a function cycles 1..5, 0 with period 6, where the body's `let` put the read in the temporal dead zone
+   * ("Cannot access 'opsv2_b' before initialization"). Not a name the script scope also declares: there the read
+   * above the local declaration is the global's.
+   */
+  protected fnHoisted: ReadonlySet<string> = new Set();
+
+  protected forwardReferencedLocals(fn: any, stmts: any[]): Set<string> {
+    const out = new Set<string>();
+    if (this.version > 2) return out;
+    const pos = (n: any): number => (n?.start?.tokenIndex ?? 0);
+    const declaredAt = new Map<string, number>();
+    for (const st of stmts) {
+      for (const c of st.local_stmt_content?.() ?? []) {
+        const d = c.var_def?.();
+        const name = d?.id?.()?.getText?.();
+        if (name && !declaredAt.has(name)) declaredAt.set(name, pos(d));
+      }
+    }
+    if (declaredAt.size === 0) return out;
+    const params = new Set<string>((fn.fun_head?.()?.id?.() ?? []).map((i: any) => i.getText()));
+    const walk = (n: any): void => {
+      if (!n) return;
+      if (isRule(n, "IdContext")) {
+        const name = n.getText();
+        const at = declaredAt.get(name);
+        const parent = n.parent;
+        if (at !== undefined && pos(n) < at && !(isRule(parent, "Var_defContext") && parent.id?.() === n)
+            && !this.isKeywordArgumentName(n) && !(isRule(parent, "Fun_callContext") && parent.id?.() === n)) out.add(name);
+        return;
+      }
+      const count = n.getChildCount?.() ?? 0;
+      for (let i = 0; i < count; i++) walk(n.getChild(i));
+    };
+    walk(fn.fun_body_multiline());
+    for (const name of [...out]) if (params.has(name) || this.scopes.declared.has(name) && this.isScriptScopeName(name)) out.delete(name);
+    return out;
+  }
+
+  /** Whether a declaration is a statement of a function body itself, not of a block inside it. */
+  private isFunctionTopLevel(def: any): boolean {
+    let n = def.parent;
+    while (n && !isRule(n, "Fun_def_multilineContext")) {
+      if (isRule(n, "Local_stmts_multilineContext") && !isRule(n.parent, "Fun_body_multilineContext")) return false;
+      n = n.parent;
+    }
+    return !!n;
+  }
+
+  /** Whether the script scope (outside every function) declares `name`. */
+  private isScriptScopeName(name: string): boolean {
+    const scopes = this.scopes.scopesOf?.get(name);
+    return !!scopes?.some((sc: any) => sc === null);
   }
 
   /** The entry code that records each outer variable the function reads with `[]`; empty if none. */
@@ -902,7 +1279,7 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   }
 
   visitLocal_stmt_content(ctx: Local_stmt_contentContext): string {
-    return this.visitContent(ctx);
+    return this.guardSlice(ctx, this.visitContent(ctx));
   }
 
   visitLoop_break(_ctx: Loop_breakContext): string {
@@ -933,9 +1310,17 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
    *
    * Subclasses extend this when they add a binding form — v2 adds ':='.
    */
+  /** The JavaScript names of the last `[a, b] = …` emitted; see trailingValueName. */
+  protected lastTupleIds: string[] | null = null;
+
   protected trailingValueName(content: Local_stmt_contentContext): string | null {
     const def = content.var_def();
-    return def ? this.visit(def.id()) : null;
+    if (def) return this.visit(def.id());
+    // A trailing tuple declaration returns the tuple it declared (TradingView v4:
+    // `f(p) => [m, u, l] = bb(close[p], len, mult)` then `[a, b, c] = f(0)`).
+    // The names visitVar_defs just emitted (a `_` throwaway gets a unique one there).
+    if ((content as any).var_defs?.() && this.lastTupleIds) return `[${this.lastTupleIds.join(", ")}]`;
+    return null;
   }
 
   /**
@@ -957,7 +1342,8 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
       content.arith_exprs() ||
       (content as any).fun_call?.() ||
       (content as any).if_expr?.() ||
-      (content as any).for_expr?.();
+      (content as any).for_expr?.() ||
+      (content as any).while_expr?.();
 
     if (isExpression) return "return " + js;
 
@@ -974,11 +1360,41 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     return js;
   }
 
+  /** `last`, the emitted last statement of a valued block, with its `return` marked as the loop's value. */
+  protected markLoopValue(last: string): string {
+    const mark = V1ToJsVisitor.LOOP_VALUE;
+    if (last.startsWith("return ")) return `return ${mark} ${last.slice(7)}`;
+    const at = last.lastIndexOf(";\nreturn ");
+    return at >= 0 ? `${last.slice(0, at + 2)}return ${mark} ${last.slice(at + 9)}` : last;
+  }
+
+  /**
+   * Before a loop's body is visited: its last statement, when a statement-`if`, is the loop's value
+   * (see `valuedIfs`).
+   */
+  protected markLoopValueIf(body: any): void {
+    const lists = (body as any).fun_body_multiline?.()?.local_stmts_multiline?.()?.local_stmts_list?.();
+    if (!lists) return;
+    const contents = lists.local_stmt_multiline().flatMap((stmt: any) => stmt.local_stmt_content());
+    const last = contents[contents.length - 1];
+    const nested = last ? this.statementIf(last) : null;
+    if (nested) this.valuedIfs.add(nested);
+  }
+
+  /** A block of an `if` chain, flagged as the loop's value when the chain is. */
+  protected visitChainBlock(block: any): string {
+    this.valuedBlockNext = this.valuedChain;
+    try { return this.visit(block); }
+    finally { this.valuedBlockNext = false; }
+  }
+
   visitLocal_stmts_list(ctx: Local_stmts_listContext): string {
     const outerShadows = this.shadowNames;
+    const outerUnderscores = this.blockUnderscores;
     this.shadowNames = new Map(outerShadows);
+    this.blockUnderscores = new Set();
     try { return this.emitLocalStmtsList(ctx); }
-    finally { this.shadowNames = outerShadows; }
+    finally { this.shadowNames = outerShadows; this.blockUnderscores = outerUnderscores; }
   }
 
   private emitLocalStmtsList(ctx: Local_stmts_listContext): string {
@@ -992,11 +1408,18 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     // `let opsv2_q1 = ..., ctx.call(...)` — a `let` list whose second binding
     // is a call, so the SyntaxError landed on the `.` of `ctx.call`.
     const contents = ctx.local_stmt_multiline().flatMap(stmt => stmt.local_stmt_content());
+    const valued = this.valuedBlockNext;
+    this.valuedBlockNext = false;
+    if (valued && this.loopDepth > 0) {
+      const nested = this.statementIf(contents[contents.length - 1]);
+      if (nested) this.valuedIfs.add(nested);
+    }
 
     const lines = contents.map((content, index) => {
       const js = this.visit(content);
       if (index === contents.length - 1 && this.suppressBlockReturn === 0) {
-        return this.returnLastStatement(content, js);
+        const last = this.returnLastStatement(content, js);
+        return valued ? this.markLoopValue(last) : last;
       }
       return js;
     });
@@ -1017,7 +1440,7 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     this.shadowPending = false;
     let name = this.visit(ctx.id());
     // Read before the shadow is registered: the initialiser sees the OUTER one.
-    let value = this.visit(ctx.arith_expr());
+    let value = this.declaredStringNa(ctx) ?? this.visit(ctx.arith_expr());
     // Records whether the host overrode this input, for a use inside security().
     if (!shadowed && this.inputGlobals.get(pineName) === ctx) {
       value = `ctx.markInput("${pineName}", ${value})`;
@@ -1043,13 +1466,117 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     if (!shadowed && this.fnDepth === 0 && this.hoisted.has(pineName)) {
       return `${name} = ctx.new_var("${key}", ${value})`;
     }
+    // Declared by the function's prologue (`forwardReferencedLocals`), for a declaration at the body's top level.
+    if (!shadowed && this.fnDepth === 1 && this.fnHoisted.has(pineName) && this.isFunctionTopLevel(ctx)) {
+      return `${name} = ctx.new_var("${key}", ${value})`;
+    }
 
     if (!shadowed && this.referencesIdentifier(ctx.arith_expr(), pineName)) {
       return `let ${name};\n${name} = ctx.new_var("${key}", ${value})`;
     }
 
+    // `_` declared again in the same block (`int _ = xs.shift()` once per array, v6: TradingView compiles it) is
+    // the same JavaScript binding: a second `let` was "Identifier 'opsv2__' has already been declared" inside a
+    // function (probes _probes/r3a-2026-12/e1 f-under; script scope already went through `letToVar`).
+    if (!shadowed && /^_+$/.test(pineName) && this.blockUnderscores) {
+      if (this.blockUnderscores.has(name)) return `${name} = ctx.new_var("${key}", ${value})`;
+      this.blockUnderscores.add(name);
+    }
+
     // Use 'let' to create a new variable in the current scope (Shadowing allowed)
     return `let ${name} = ctx.new_var("${key}", ${value})`;
+  }
+
+  /** The underscore-only names (`_`) a local block has declared so far; null outside one. */
+  protected blockUnderscores: Set<string> | null = null;
+
+  /**
+   * `string s = na` holds the empty string, not NaN, v4 to v6 (TradingView, vprobe-tradesfix-2026-12/b2r strna_cmp, strna_len:
+   * `s == na` is true, `str.length(s)` 0, `s + "ab"` 2 long, `str.tostring(s)` and `str.format("{0}", s)` empty,
+   * `str.contains("abc", s)` true). `"\"\""` when the declaration names the string type and starts from `na`, else null.
+   */
+  protected declaredStringNa(ctx: Var_defContext): string | null {
+    if (this.version < 4) return null;
+    const c = ctx as any;
+    const declared = (c.field_type?.() ?? c.type_name?.())?.getText();
+    return declared === "string" && ctx.arith_expr().getText() === "na" ? '""' : null;
+  }
+
+  /** Whether an expression is a string literal. */
+  protected isStringLiteral(node: any): boolean {
+    return /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')$/.test(node?.getText?.() ?? "");
+  }
+
+  /** The value of a block's last statement, or null. */
+  protected blockTail(block: any): any | null {
+    const lines = block?.fun_body_multiline?.()?.local_stmts_multiline?.()
+      ?.local_stmts_list?.()?.local_stmt_multiline?.();
+    const contents = lines?.[lines.length - 1]?.local_stmt_content?.();
+    return contents?.[contents.length - 1] ?? null;
+  }
+
+  /** The value an arm of a switch ends with, or null. */
+  protected caseTail(arm: any): any | null {
+    const block = arm.stmts_block?.();
+    if (block) return this.blockTail(block);
+    const contents = arm.local_stmt_singleline?.()?.local_stmt_content?.();
+    return contents?.[contents.length - 1] ?? null;
+  }
+
+  /** The script's parse tree, for whole-script reads (`isReadOutside`). */
+  protected scriptTree: ParseTree | null = null;
+
+  /**
+   * Names whose value derives from a user function's result: a declaration, `:=` or tuple declaration whose value
+   * calls a user function or reads a name already in the set (built in source order).
+   */
+  protected userCallDerived = new Set<string>();
+
+  protected collectUserCallDerived(root: ParseTree): void {
+    const walk = (n: any): void => {
+      if (!n) return;
+      const rule = isRule(n, "Var_defContext") || isRule(n, "Var_assignContext");
+      const tuple = isRule(n, "Var_defsContext");
+      if (rule || tuple) {
+        // Children first: the value's own nested declarations (an `if` body) come earlier in source order.
+        const value = n.arith_expr?.();
+        if (value && this.dependsOnUserCall(value)) {
+          if (tuple) for (const id of n.ids_array().id()) this.userCallDerived.add(id.getText());
+          else this.userCallDerived.add(n.id().getText());
+        }
+      }
+      const count = n.getChildCount?.() ?? 0;
+      for (let i = 0; i < count; i++) walk(n.getChild(i));
+    };
+    walk(root);
+  }
+
+  /** Whether a call's arguments depend on a user function's result (TradingView then cannot size its tuple). */
+  protected argsDependOnUserCall(call: Fun_callContext): boolean {
+    return this.dependsOnUserCall((call as any).fun_actual_args?.());
+  }
+
+  /** A user function call, or a name in `userCallDerived`, appears in this subtree. */
+  protected dependsOnUserCall(n: any): boolean {
+    if (!n) return false;
+    if (isRule(n, "Fun_callContext") && this.userCallee(n)) return true;
+    if (isRule(n, "IdContext") && this.userCallDerived.has(n.getText())) return true;
+    const count = n.getChildCount?.() ?? 0;
+    for (let i = 0; i < count; i++) if (this.dependsOnUserCall(n.getChild(i))) return true;
+    return false;
+  }
+
+  /** Whether `name` is referenced anywhere in the script outside this tuple declaration's own name list. */
+  protected isReadOutside(decl: Var_defsContext, name: string): boolean {
+    const own = new Set<any>(decl.ids_array().id());
+    const scan = (n: any): boolean => {
+      if (!n || own.has(n)) return false;
+      if (isRule(n, "IdContext") && n.getText() === name) return true;
+      const count = n.getChildCount?.() ?? 0;
+      for (let i = 0; i < count; i++) if (scan(n.getChild(i))) return true;
+      return false;
+    };
+    return scan(this.scriptTree);
   }
 
   // Handle: [a, b] = myFunc()
@@ -1078,11 +1605,22 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
 
     this.checkTupleSource(ctx, ids);
 
-    const idsArrayJs = `[${ids.join(", ")}]`; 
-    const idsStringsJs = `[${ids.map(id => `"${this.seriesKey(id)}"`).join(", ")}]`;
     const value = this.visit(ctx.arith_expr());
+    // A name the initialiser reads that an outer scope declares: the tuple declares a shadow, under a fresh name,
+    // after the initialiser has read the outer one (as `visitVar_def` does for one name).
+    const shadows = this.tupleShadowNames(ctx);
+    if (shadows.size) ctx.ids_array().id().forEach((i, k) => { if (shadows.has(i.getText())) ids[k] = this.shadowedName(i.getText(), ids[k]); });
+    this.lastTupleIds = ids;
+
+    const idsArrayJs = `[${ids.join(", ")}]`;
+    const idsStringsJs = `[${ids.map(id => `"${this.seriesKey(id)}"`).join(", ")}]`;
 
     return `let ${idsArrayJs} = ctx.new_vars(${idsStringsJs}, ${value})`;
+  }
+
+  /** The names of a `[a, b] = …` that shadow an outer variable its initialiser reads; none before v3 (see v3). */
+  protected tupleShadowNames(_ctx: Var_defsContext): Set<string> {
+    return new Set();
   }
 
   /**
@@ -1092,6 +1630,10 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   protected checkTupleSource(ctx: Var_defsContext, ids: string[]): void {
     // V2 Constraint: Multi-variable assignment MUST originate from an authorized built-in tuple return
     const arith = ctx.arith_expr();
+
+    // ...or from an `if` whose branches end in tuples: TradingView v3 ran
+    // `[rsi, hi, lo] = if a < b` / `    [x, y, z]` / `else` / `    [p, q, r]` (1e838ed757).
+    if ((arith as any)?.if_expr?.()) return;
     
     // Recursive helper to find the first fun_call in an expression tree
     const findFunCall = (node: any): Fun_callContext | null => {
@@ -1121,7 +1663,9 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
         // what it was handed. Null before v4, which has no tuple expressions.
         const argumentArity = this.tupleArityFromArgument(funCall);
         if (argumentArity !== null) {
-            if (argumentArity !== ids.length) {
+            if (argumentArity !== ids.length && !this.dropsTrailingTupleValues(argumentArity, ids.length, this.tupleArgumentFunction(funCall))
+                && !(ids.length < argumentArity && this.tupleArgumentCallHasArguments(funCall))) {
+                if (ids.length < argumentArity) throw this.tupleCountMismatch(ctx, argumentArity, ids.length);
                 throw this.err(
                     ctx,
                     `'${funcName}' was given a ${argumentArity}-element tuple, but you ` +
@@ -1173,7 +1717,31 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
                     `'[ ... ]' list, so there is nothing to unpack into ${ids.length} variables.`,
                 );
             }
-            if (arity !== ids.length) {
+            // v5+ drops trailing values instead (see dropsTrailingTupleValues).
+            if (arity !== ids.length && !this.dropsTrailingTupleValues(arity, ids.length, funcName)) {
+                // TradingView cannot size the tuple at the call (and skips the check) when the function ends in an
+                // `if` or an argument depends on a user function's result (probes vprobe-tuple3-2026-12).
+                const unsized = !!this.scopes.conditionalTupleFunctions?.has(funcName) || this.argsDependOnUserCall(funCall);
+                if (this.version <= 3 && unsized) {
+                    // Fewer names take the leading values; extra names are na but may not be read anywhere else.
+                    const rawIds = ctx.ids_array().id();
+                    const read = rawIds.map((id, i) => [id.getText(), i] as const)
+                        .slice(arity).filter(([name]) => this.isReadOutside(ctx, name));
+                    if (read.length) {
+                        // TradingView reports a v1 script's index error at line 1.
+                        const at: SourceLocated = this.version === 1 ? { start: { line: 1, column: 0 } } as any : ctx;
+                        throw this.err(at, `Assertion failed: Array index out of bounds! Array size is ${arity} index is ${read[0][1]}`);
+                    }
+                    return;
+                }
+                if (this.version === 4 && unsized) {
+                    if (ids.length < arity) return;
+                    throw this.err(ctx, `Syntax error: Array index out of bounds! Array size is ${arity} index is ${arity}`);
+                }
+                // v1-v3 refuse MORE variables than values in every shape, even when the extras are never used
+                // (probes x3ml_v3 ... x3study_v3, vprobe-errorsAB-2026-12).
+                if (this.version <= 3 && ids.length > arity) throw this.tupleCountMismatch(ctx, arity, ids.length);
+                if (ids.length < arity) throw this.tupleCountMismatch(ctx, arity, ids.length);
                 throw this.err(
                     ctx,
                     `'${funcName}' returns ${arity} values, but you provided ${ids.length} variables.`,
@@ -1184,6 +1752,41 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
         throw this.err(ctx, `Multi-variable assignment must originate directly from a supported built-in function call.`);
     }
 
+  }
+
+  /**
+   * Fewer variables than the tuple has values. TradingView refuses it at every version, with one exception
+   * (probes c7_*, w_c7_*, z_c7_*, vprobe-errorsCD-2026-12): a user function WITH a parameter whose value is an
+   * `if` / `switch` block (v4, v5 and v6; the shape of `retestEvent(c1, …)` in a published v5 script) drops
+   * the trailing values.
+   */
+  protected dropsTrailingTupleValues(width: number, vars: number, fn?: string | null): boolean {
+    return this.version >= 4 && vars < width && !!fn && !!this.scopes.conditionalTupleFunctions?.has(fn);
+  }
+
+  /**
+   * v5+: a security call whose expression is a function call WITH arguments keeps the first values when fewer names
+   * are given (TradingView, probes _probes/r3a-2026-12/batch5 e1: `[c, d] = request.security(sym, "240", g(close))`
+   * with a three-value `g` plots g's first two on v5 and v6; `f()` without arguments is CE10239 there, and v4
+   * refuses both).
+   */
+  protected tupleArgumentCallHasArguments(_call: Fun_callContext): boolean {
+    return false;
+  }
+
+  /** The user function whose tuple a call hands over as an argument (`request.security(sym, tf, f())`), or null. */
+  protected tupleArgumentFunction(_call: Fun_callContext): string | null {
+    return null;
+  }
+
+  /** TradingView's error for fewer variables than values, in the version's own words. */
+  protected tupleCountMismatch(ctx: SourceLocated, right: number, left: number): Error {
+    const v = this.version;
+    return this.err(ctx, v <= 2 ? `Assertion failed: Array lengths are different! lvalue length is ${left} rvalue lenght is ${right}`
+      : v === 3 ? `Assertion failed: Tuple lengths are different! lvalue length is ${left} rvalue lenght is ${right}`
+      : v === 4 ? `Syntax error: Tuple lengths are different! lvalue length is ${left} rvalue length is ${right}.`
+      : `Syntax error: The quantities of tuple elements on each side of the assignment operator do not match. ` +
+        `The right side has ${right} but the left side has ${left}.` + (v === 6 ? "(CE10239)" : ""));
   }
 
   visitIds_array(ctx: Ids_arrayContext): string {
@@ -1234,6 +1837,8 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   }
 
   visitIf_expr(ctx: If_exprContext): string {
+    // v1 has no `if` (TradingView: probe vprobe-trades2-2026-12/loops/v1_if, capture b3-out/25_v1_if).
+    if (this.version === 1) throw this.err(ctx, "no viable alternative at input 'if'. Try to add line '//@version=2' to the top of your script");
     const cond = this.visit(ctx.ternary_expr());
 
     // An `if` normally becomes an IIFE, because a block's last statement is
@@ -1251,7 +1856,8 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     // failed to compile with "Illegal break statement". In statement position
     // the block's value is discarded anyway, so the IIFE buys nothing there —
     // emit a plain `if` and suppress the trailing return that made it necessary.
-    const plain = this.loopDepth > 0 && this.isStatementPosition(ctx);
+    const valued = this.valuedIfs.has(ctx);
+    const plain = valued || (this.loopDepth > 0 && this.isStatementPosition(ctx));
 
     // Suppression stops at the IIFE boundary — it is SET, not incremented.
     //
@@ -1272,9 +1878,12 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     // emitted `(() => { if (...) { 1; } else { 2; } })()`, so `v` was
     // `undefined` on every bar — no error, just a silently empty variable.
     const saved = this.suppressBlockReturn;
-    this.suppressBlockReturn = plain ? saved + 1 : 0;
+    const savedChain = this.valuedChain;
+    // A valued `if` keeps its blocks' returns (marked, they become the loop's value).
+    this.suppressBlockReturn = plain && !valued ? saved + 1 : 0;
+    this.valuedChain = valued;
     try {
-      const thenBlock = this.visit(ctx.stmts_block(0));
+      const thenBlock = this.visitChainBlock(ctx.stmts_block(0));
       let result = `if (ctx.truthy(${cond})) ${thenBlock}`;
       const alternative = this.emitElseBranch(ctx);
       if (alternative !== null) result += ` else ${alternative}`;
@@ -1298,6 +1907,7 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
       return plain ? result : `(() => { ${result} return ${this.ifFallthrough(ctx)}; })()`;
     } finally {
       this.suppressBlockReturn = saved;
+      this.valuedChain = savedChain;
     }
   }
 
@@ -1309,8 +1919,9 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
    * so the unspecified branch yields `false` — which is the "KNOWN GAP" noted
    * above, closed for the version where TradingView made it the rule.
    */
-  protected ifFallthrough(_ctx: If_exprContext): string {
-    return "NaN";
+  protected ifFallthrough(ctx: If_exprContext): string {
+    // A string-valued `if` that runs no branch is the empty string (v4 to v6: `str.length` of it is 0).
+    return this.version >= 4 && this.isStringLiteral(this.blockTail(ctx.stmts_block(0))) ? '""' : "NaN";
   }
 
   /**
@@ -1330,16 +1941,22 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
    * Both are already set when this runs, so an override inherits them for free.
    */
   protected emitElseBranch(ctx: If_exprContext): string | null {
-    return ctx.IF_COND_ELSE() ? this.visit(ctx.stmts_block(1)) : null;
+    return ctx.IF_COND_ELSE() ? this.visitChainBlock(ctx.stmts_block(1)) : null;
   }
 
   visitFor_expr(ctx: For_exprContext): string {
+    // v1 has no `for` (TradingView: probe vprobe-trades2-2026-12/loops/v1_for, capture b3-out/24_v1_for).
+    if (this.version === 1) {
+      const last = ctx.getChild(ctx.getChildCount() - 2) as any;
+      const header = ctx.start!.tokenSource!.inputStream!.getTextFromRange(ctx.start!.start, last.stop?.stop ?? ctx.start!.stop);
+      throw this.err(ctx, `Script could not be translated from: ${header}`);
+    }
     const varName = this.visit(ctx.var_def().id());
     const startVal = this.visit(ctx.var_def().arith_expr());
     const endVal = this.visit(ctx.ternary_expr(0));
     this.loopDepth++;
     let rawBody: string;
-    try { rawBody = this.visit(ctx.stmts_block()); }
+    try { this.markLoopValueIf(ctx.stmts_block()); rawBody = this.visit(ctx.stmts_block()); }
     finally { this.loopDepth--; }
 
     let stepVal = "1";
@@ -1364,7 +1981,12 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     // `return_expression` to evaluate, and Pine's answer for a value that was
     // never produced is `na`. Left uninitialised this returned JavaScript
     // `undefined`, which reads as NaN in arithmetic but is not `na` to `na(x)`.
-    const loop = `let ${res} = NaN;\n  ${loopDef} {\n    ${safeBody}\n  }\n  return ${res};`;
+    // TradingView RE10021 in v2-v6 (probes vprobe-errorsE-2026-12): a step that is not above zero (0, or
+    // negative in either direction) stops the script when the loop is reached; step 0 used to never advance.
+    const stepCheck = ctx.FOR_STMT_BY()
+      ? `if (!((${stepVal}) > 0) && !Number.isNaN(Number(${stepVal}))) throw new Error("'step' in loop must be greater than zero.");\n  `
+      : "";
+    const loop = `let ${res} = NaN;\n  ${stepCheck}${loopDef} {\n    ${safeBody}\n  }\n  return ${res};`;
 
     return `(() => {\n  ${loop}\n})()`;
   }
@@ -1406,13 +2028,21 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     let funcDepth = 0;
     let depth = 0;
     const returns: { index: number, depth: number }[] = [];
+    /** The returns that are the value of a trailing statement-`if` (see `valuedIfs`). */
+    const valued: number[] = [];
+    const mark = V1ToJsVisitor.LOOP_VALUE;
 
     for (let i = 0; i < rawBody.length; i++) {
         const char = rawBody[i];
 
         // Skip through strings safely
         if (inString) {
-            if (char === stringChar && rawBody[i - 1] !== '\\') inString = false;
+            // A quote ends the string unless an ODD run of backslashes escapes it ("\\" ends it).
+            if (char === stringChar) {
+                let slashes = 0;
+                while (rawBody[i - 1 - slashes] === '\\') slashes++;
+                if (slashes % 2 === 0) inString = false;
+            }
             continue;
         }
         if (char === '"' || char === "'" || char === '`') {
@@ -1443,13 +2073,22 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
             const prev = i === 0 ? ' ' : rawBody[i - 1];
             // Must be preceded by space, newline, semicolon, or block boundary
             if (/[ \n;{}]/.test(prev) && funcDepth === 0) {
-                returns.push({ index: i, depth });
+                if (rawBody.startsWith(mark, i + 7)) valued.push(i);
+                else returns.push({ index: i, depth });
             }
         }
     }
 
     let safeBody = rawBody;
-    if (returns.length > 0) {
+    if (valued.length > 0) {
+        // The loop's value is its last iteration's last statement: an `if` that takes no branch is `na`.
+        // An iteration left by `break` or `continue` does not change it: the value is committed at the body's end.
+        const it = `${res}_it`;
+        for (let k = valued.length - 1; k >= 0; k--) {
+            safeBody = safeBody.substring(0, valued[k]) + `${it} = ` + safeBody.substring(valued[k] + 7 + mark.length + 1);
+        }
+        safeBody = `let ${it} = NaN;\n    ${safeBody}\n    ${res} = ${it};`;
+    } else if (returns.length > 0) {
         // Find the absolute shallowest depth where one of OUR returns exists
         const minDepth = Math.min(...returns.map(r => r.depth));
         const topLevelReturns = returns.filter(r => r.depth === minDepth);
@@ -1484,7 +2123,8 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
    * v1-v3: a stateful call in either branch of `c ? a : b` runs on every bar.
    * TradingView, `a = n % 3 == 0 ? atr(3) : na` on v1, v2 and v3: `a` equalled the
    * every-bar `atr(3)` exactly on the called bars (dev-docs/tv-parity/_probes/atr-branch/
-   * run-20261113-v1v3). v4 overrides this: v4-v6 ternaries are not probed and stay lazy.
+   * run-20261113-v1v3). v4 overrides this: v4-v6 run only the branch picked, but a history reference's
+   * base in a branch is written every time the ternary runs (probes r4e6-2026-12 b2combo_v4..v6, b4hist_v6).
    */
   protected ternaryRunsBothBranches(): boolean { return true; }
 
@@ -1493,18 +2133,243 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
 
     // Check if the COND ('?') token exists
     if (ctx.COND()) {
-      const trueBranch = this.visit(ctx.ternary_expr(0));
-      const falseBranch = this.visit(ctx.ternary_expr(1));
+      // v4-v6 (lazy ternary): the base of a history reference `(expr)[n]` in a branch is still written
+      // every time the ternary runs, ahead of it, and read by name in the branch; the rest of the branch
+      // stays lazy. TradingView, probes r4e6-2026-12 b2combo_v6 and b4hist_v6: `d ? ta.cum(1)[1] : na`
+      // is bar_index on the bars `d` holds (`d ? ta.cum(1) : na` counts only those bars), and
+      // `d ? ta.highest(high, 3)[1] : ...` the previous bar's highest. Inside an `if` body nothing moves.
+      const lazy = !this.ternaryRunsBothBranches();
+      const outerBases = this.lazyHistoryBases;
+      const bases: string[] = outerBases ?? [];
+      if (lazy) this.lazyHistoryBases = bases;
+      let trueBranch: string, falseBranch: string;
+      try {
+        trueBranch = this.visit(ctx.ternary_expr(0));
+        falseBranch = this.visit(ctx.ternary_expr(1));
+      } finally {
+        if (lazy) this.lazyHistoryBases = outerBases;
+      }
+      // v1 to v3 refuse a string beside `na` or a number, and two strings under a series condition (vprobe-final3-2026-12 ce/).
+      if (this.version <= 3) this.enforceStringTernaryOverload(ctx);
+      else this.enforceStringNumberTernary(ctx);
+      // An `na` beside a string is the empty string (v4 to v6: `str.length(close > 1e12 ? "q" : na)` is 0).
+      if (this.version >= 4) {
+        const t = ctx.ternary_expr(0), f = ctx.ternary_expr(1);
+        if (f.getText() === "na" && this.isStringLiteral(t)) falseBranch = '""';
+        else if (t.getText() === "na" && this.isStringLiteral(f)) trueBranch = '""';
+      }
       // ctx.truthy, not the raw value: a condition held in a variable is a
       // Series object, and every object is truthy in JS. See Context.truthy.
       if (this.ternaryRunsBothBranches()) {
         // Both branches are evaluated, the condition first, then the one it picks is kept.
         return `${this.PREFIX}$pick(ctx.truthy(${cond}), ${trueBranch}, ${falseBranch})`;
       }
-      return `(ctx.truthy(${cond}) ? ${trueBranch} : ${falseBranch})`;
+      const ternary = `(ctx.truthy(${cond}) ? ${trueBranch} : ${falseBranch})`;
+      // An enclosing lazy chain or ternary writes them; otherwise write them here, ahead of it.
+      if (outerBases || bases.length === 0) return ternary;
+      return `(${bases.join(", ")}, ${ternary})`;
     }
     
     return cond;
+  }
+
+  /**
+   * What a ternary operand is where PROVABLE, else null (then nothing is refused): its type and qualifier, spelled
+   * per version by `ternaryKindText`. Names count only through facts that hold for the whole script: bound once, in
+   * one scope, never reassigned, not a function parameter or local (`classifyOperand`'s rules). A name declared as a
+   * string in one block and a number in another, a parameter, a field, a method result, `array.get`, `request.*`: unknown.
+   */
+  protected ternaryArg(node: any, depth = 0): TernaryArg | null {
+    if (!node || depth > 4) return null;
+    const n = unwrap(node);
+    const kind = ruleName(n);
+    const text: string = n.getText?.() ?? "";
+    if (text === "true" || text === "false") return { t: "bool", q: "literal" };
+    if (kind === "Fun_callContext") {
+      if (n.call_suffix?.()?.length) return null;
+      const callee: string = n.id?.()?.getText?.() ?? "";
+      if (this.userFunctions.has(callee) || this.scopes.functions.has(callee) || this.methodNames.has(callee)) return null;
+      const aa = n.fun_actual_args?.();
+      const pos: any[] = aa?.pos_args() ? this.positionalArgs(aa.pos_args()!) : [];
+      const kws: string[] = (aa?.kw_args()?.kw_arg() ?? []).map((a: any) => a.id().getText());
+      if (/^(?:str\.)?tostring$/.test(callee)) return { t: "string", q: "series" };
+      if (callee === "input.bool") return { t: "bool", q: "input" };
+      if (callee === "input.string") return { t: "string", q: "input" };
+      if (callee === "input" && pos.length >= 1 && !kws.includes("type")) {
+        const first = pos[0].getText();
+        if (first === "true" || first === "false") return { t: "bool", q: "input" };
+        if (this.isStringLiteral(unwrap(pos[0]))) return { t: "string", q: "input" };
+      }
+    }
+    if (kind === "IdContext" && /^[A-Za-z_]\w*$/.test(text) && this.scopes.bound.has(text)) {
+      // A name bound once and never reassigned, outside any function: its initialiser decides (a literal one makes it const).
+      if (this.scopes.functionScoped.has(text)) return null;
+      const decls = this.scopes.constDecls?.get(text) ?? [];
+      if (!this.scopes.mutated.has(text) && decls.length === 1 && !decls[0].mod && !decls[0].qual && !decls[0].type && this.scopes.scopesOf.get(text)?.length === 1) {
+        const init = this.ternaryArg(decls[0].init, depth + 1);
+        if (init) return { ...init, q: init.q === "literal" ? "const" : init.q };
+      }
+    }
+    if (kind === "Fun_callContext" || kind === "IdContext" || kind === "Num_literalContext" || this.isStringLiteral(n) || kind === "Add_exprContext" && !this.hasOperatorOtherThan(n, "+")) {
+      const c = this.classifyOperand(n);
+      if (c && !c.fn && c.q !== "?") return { t: c.t, q: c.q as TernaryArg["q"], n: c.n };
+    }
+    // Comparisons and logic over a series operand are series bools; arithmetic over one is a series number.
+    const operands = ((): any[] | null => {
+      if (kind === "Or_exprContext") return n.and_expr?.() ?? null;
+      if (kind === "And_exprContext") return n.eq_expr?.() ?? null;
+      if (kind === "Eq_exprContext") return n.cmp_expr?.() ?? null;
+      if (kind === "Cmp_exprContext") return n.add_expr?.() ?? null;
+      if (kind === "Unary_exprContext" && n.NOT?.()) return [n.sqbr_expr()];
+      return null;
+    })();
+    if (operands && operands.length >= (kind === "Unary_exprContext" ? 1 : 2)) {
+      const parts = operands.map((o: any) => this.ternaryArg(o, depth + 1));
+      return parts.some((p: TernaryArg | null) => p && (p.t === "number" || p.t === "bool") && p.q === "series") ? { t: "bool", q: "series" } : null;
+    }
+    if ((kind === "Add_exprContext" || kind === "Mult_exprContext") && (n.mult_expr?.() ?? n.unary_expr?.()).length > 1) {
+      const parts = (n.mult_expr?.() ?? n.unary_expr?.()).map((o: any) => this.ternaryArg(o, depth + 1));
+      if (parts.every((p: TernaryArg | null) => p?.t === "number") && parts.some((p: TernaryArg | null) => p?.q === "series")) return { t: "number", q: "series", n: "float" };
+      return null;
+    }
+    if (kind === "Sqbr_exprContext" && n.arith_expr?.()) {
+      const base = this.ternaryArg(n.atom?.(), depth + 1);
+      return base && (base.t === "number" || base.t === "bool") ? { ...base, q: "series" } : null;
+    }
+    return null;
+  }
+
+  /** `a + b - c` is not a concatenation: true when the expression uses an operator other than `op`. */
+  private hasOperatorOtherThan(n: any, op: string): boolean {
+    const count = n.mult_expr?.().length ?? 0;
+    for (let i = 1; i < count; i++) if (this.operatorBefore(n, i) !== op) return true;
+    return false;
+  }
+
+  /** The type name v1-v3's overload errors give an operand (`literal__bool`, v3 `literal bool`, ...). */
+  private ternaryKindText(o: TernaryArg): string | null {
+    const v3 = this.version === 3;
+    const lit = (base: string): string => v3 ? `literal ${base}` : `literal__${base}`;
+    if (o.t === "na") return "na";
+    if (o.t === "bool") return o.q === "literal" ? lit("bool") : o.q === "const" ? (v3 ? "const bool" : "bool") : o.q === "input" ? "bool" : v3 ? "series[bool]" : "series__bool";
+    if (o.t === "string") return o.q === "literal" ? lit("string") : o.q === "const" && v3 ? "const string" : "string";
+    const base = o.n === "int" ? "integer" : "float";
+    if (o.q === "literal") return lit(base);
+    if (o.q === "const") return v3 ? `const ${base}` : base;
+    return o.q === "input" ? base : "series";
+  }
+
+  /**
+   * v1-v3: `c ? a : b` is the overload call `?:(c, a, b)`, and the string overloads are only (bool, string, string) and
+   * (float, string, string) (v3: (const bool, const string, const string)). TradingView refuses (a) a string beside
+   * `na`, (b) a string beside a number, (c) two strings under a SERIES condition; any other condition compiles
+   * (vprobe-final3-2026-12 ce/ ce2/, v1-v3, 7 condition kinds x 7 branch kinds). The text names each argument by its kind;
+   * it never ends with `;`. Nothing is refused unless both branches (and for (c) the condition) are provable. For (a)
+   * and (b) the refusal does not depend on the condition, so one that is not provable is spelled `series__bool`.
+   */
+  protected enforceStringTernaryOverload(ctx: Ternary_exprContext): void {
+    const a = this.ternaryArg(ctx.ternary_expr(0)), b = this.ternaryArg(ctx.ternary_expr(1));
+    if (!a || !b || (a.t !== "string" && b.t !== "string")) return;
+    const cond = this.ternaryArg(ctx.or_expr());
+    const other = a.t === "string" ? b : a;
+    const bothStrings = other.t === "string";
+    if (bothStrings ? !(cond && (cond.t === "bool" || cond.t === "number") && cond.q === "series") : other.t !== "na" && other.t !== "number") return;
+    const v = this.version;
+    const given = [cond ? this.ternaryKindText(cond) : v === 3 ? "series[bool]" : "series__bool", this.ternaryKindText(a), this.ternaryKindText(b)];
+    if (given.some(g => !g)) return;
+    const overloads = v === 3
+      ? `?:(bool, bool, bool) => bool; ?:(bool, integer, integer) => integer; ?:(bool, float, float) => float; ?:(bool, color, color) => color; ?:(bool, series, series) => series; ?:(bool, series[integer], series[integer]) => series[integer]; ?:(bool, series[color], series[color]) => series[color]; ?:(bool, string, string) => string; ?:(const bool, const bool, const bool) => const bool; ?:(const bool, const integer, const integer) => const integer; ?:(const bool, const float, const float) => const float; ?:(const bool, const string, const string) => const string; ?:(const bool, const color, const color) => const color; ?:(series[bool], bool, bool) => series[bool]; ?:(series[bool], integer, integer) => series[integer]; ?:(series[bool], float, float) => series; ?:(series[bool], color, color) => series[color]; ?:(series[bool], series[integer], series[integer]) => series[integer]; ?:(series[bool], series[color], series[color]) => series[color]; ?:(series[bool], series[bool], series[bool]) => series[bool]; ?:(series[bool], series, series) => series`
+      : `?:(bool, integer, integer) => integer; ?:(bool, float, float) => float; ?:(bool, series, series) => series; ?:(bool, series__color, series__color) => series__color; ?:(bool, bool, bool) => bool; ?:(bool, string, string) => string; ?:(series__bool, integer, integer) => series__integer; ?:(series__bool, float, float) => series; ?:(series__bool, series, series) => series; ?:(series__bool, series__color, series__color) => series__color; ?:(series__bool, bool, bool) => series__bool; ?:(float, integer, integer) => integer; ?:(float, float, float) => float; ?:(float, series, series) => series; ?:(float, series__color, series__color) => series__color; ?:(float, bool, bool) => bool; ?:(float, string, string) => string; ?:(series, integer, integer) => series__integer; ?:(series, float, float) => series; ?:(series, series, series) => series; ?:(series, series__color, series__color) => series__color; ?:(series, bool, bool) => series__bool`;
+    throw this.err(ctx, `${v === 1 ? "Error: " : ""}Cannot call \`operator ?:\` with arguments (${given.join(", ")}); available overloads: ${overloads}`);
+  }
+
+  /** The qualifier TradingView gives the call: the strongest of its operands'; null when one is not provable. */
+  protected ternaryQualifier(parts: Array<TernaryArg | null>): "const" | "input" | "series" | null {
+    let rank = 0;
+    for (const p of parts) {
+      if (!p) return null;
+      rank = Math.max(rank, p.t === "na" || p.q === "literal" || p.q === "const" ? 0 : p.q === "input" ? 1 : 2);
+    }
+    return (["const", "input", "series"] as const)[rank];
+  }
+
+  /**
+   * v4-v6: a string beside a number is refused (vprobe-final3-2026-12 ce/, section B); one line, v4 `expr1..3`, v5-v6 `expr0..2`.
+   * A string LITERAL is blamed, its expected type the number's at the call's qualifier (const / input / series; a
+   * series condition with a literal number: v4 bare `integer`, v5+ `simple int`). A const string NAME beside a literal
+   * number: the number is blamed under a const condition (expected `const string`), the name under a series one.
+   * `before` are lines already owed (v6 prints a refused condition first, and then reads the condition as const).
+   * Anything else is not probed and not refused.
+   */
+  protected enforceStringNumberTernary(ctx: Ternary_exprContext, before: string[] = []): void {
+    const line = this.stringNumberLine(ctx, before.length > 0);
+    const all = line ? [...before, line] : before;
+    if (all.length) throw this.err(ctx, all.join("\n"));
+  }
+
+  private stringNumberLine(ctx: Ternary_exprContext, condRefused: boolean): string | null {
+    const v = this.version;
+    const nodes = [ctx.ternary_expr(0), ctx.ternary_expr(1)];
+    const a = this.ternaryArg(nodes[0]), b = this.ternaryArg(nodes[1]);
+    if (!a || !b) return null;
+    const si = a.t === "string" && b.t === "number" ? 0 : b.t === "string" && a.t === "number" ? 1 : -1;
+    if (si < 0) return null;
+    const str = si === 0 ? a : b, num = si === 0 ? b : a;
+    const strNode = unwrap(nodes[si]), numNode = unwrap(nodes[1 - si]);
+    const c = this.ternaryArg(ctx.or_expr());
+    // A refused v6 condition prints first and reads const; otherwise the condition's own qualifier.
+    const cq = condRefused ? "const" : c && (c.t === "na" || c.t === "bool" || c.t === "number") ? (c.t === "na" || c.q === "literal" || c.q === "const" ? "const" : c.q) : null;
+    if (!cq) return null;
+    const intName = v === 4 ? "integer" : "int";
+    const numName = num.n === "int" ? intName : "float";
+    let blamedIdx: number, kind: string, repr: string, expected: string;
+    if (str.q === "literal") {
+      const literalNumber = num.q === "literal" && /^(?:\d+|\d*\.\d+)$/.test(numNode.getText());
+      if (!literalNumber && !(num.q === "series" && /^[A-Za-z_]\w*$/.test(numNode.getText()))) return null;
+      blamedIdx = si;
+      kind = "literal string";
+      repr = strNode.getText().slice(1, -1);
+      if (num.q === "series") expected = v === 4 ? `series[${numName}]` : `series ${numName}`;
+      else if (cq === "const" || cq === "input") expected = `${cq} ${numName}`;
+      else expected = v === 4 ? numName : `simple ${numName}`;
+    } else if (str.q === "const" && si === 0 && num.q === "literal" && num.n === "int" && /^\d+$/.test(numNode.getText())) {
+      if (cq === "const") {
+        blamedIdx = 1;
+        kind = v === 4 ? "literal integer" : "literal int";
+        repr = numNode.getText();
+        expected = "const string";
+      } else if (cq === "series") {
+        blamedIdx = 0;
+        kind = "const string";
+        repr = strNode.getText();
+        expected = v === 4 ? "integer" : "simple int";
+      } else return null;
+    } else return null;
+    const arg = `expr${blamedIdx + 1 + (v === 4 ? 1 : 0)}`;
+    if (v === 4) return `Cannot call 'operator ?:' with '${arg}'=${kind}. The argument should be of type: ${expected}`;
+    if (v === 5) return `Cannot call 'operator ?:' with argument '${arg}'='${repr}'. An argument of '${kind}' type was used but a '${expected}' is expected.`;
+    return `Cannot call "operator ?:" with argument "${arg}"="${repr}". An argument of "${kind}" type was used but a "${expected}"  is expected.(CE10123)`;
+  }
+
+  /**
+   * v6: a condition that is `na` or an int / float is refused with TradingView's text (vprobe-final3-2026-12 ce/ c_na_*, c_int_*,
+   * c_iser_*): `"expr0"="<text>"`, its kind (`simple na`, `literal int`, `series int`) and `"<q> bool"` expected, where q is the
+   * strongest qualifier among the branches. Only an `na`, a number literal or a built-in series is spelled; a branch that is
+   * not provable counts as series for `na` and leaves a number to the migration text (returns []).
+   */
+  protected ternaryConditionLines(ctx: Ternary_exprContext): string[] {
+    const condNode = unwrap(ctx.or_expr());
+    const text: string = condNode.getText();
+    const c = this.ternaryArg(condNode);
+    if (!c || (c.t !== "na" && c.t !== "number")) return [];
+    let kind: string;
+    if (c.t === "na") kind = "simple na";
+    else if (c.q === "literal" && /^(?:\d+|\d*\.\d+)$/.test(text)) kind = `literal ${c.n === "int" || /^\d+$/.test(text) ? "int" : "float"}`;
+    else if (c.q === "series" && /^[A-Za-z_]\w*$/.test(text) && !this.scopes.bound.has(text)) kind = `series ${c.n}`;
+    else return [];
+    const q = this.ternaryQualifier([this.ternaryArg(ctx.ternary_expr(0)), this.ternaryArg(ctx.ternary_expr(1))]) ?? (c.t === "na" ? "series" : null);
+    if (!q) return [];
+    return [`Cannot call "operator ?:" with argument "expr0"="${text}". An argument of "${kind}" type was used but a "${q} bool"  is expected.(CE10123)`];
   }
 
   // `and` / `or` take BOOLEANS, so each operand goes through ctx.truthy for the
@@ -1590,6 +2455,16 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     this.enforceNaComparison(ctx);
     const parts = ctx.cmp_expr().map((e) => this.visit(e));
     if (parts.length === 1) return parts[0];
+    // The flat `session` constant is the input type at v1-v3, but `session == "session"` is false on TradingView
+    // (probes sessval_v1..v3): compared, it reads as an unnamed string.
+    if (this.version <= 3) {
+      ctx.cmp_expr().forEach((e, i) => { if (e.getText() === "session") parts[i] = JSON.stringify("session_constant"); });
+    }
+    // v1-v3: a constant built with `+` never equals a plain constant string (see `constStrKind`).
+    if (this.version <= 3 && parts.length === 2) {
+      const [ka, kb] = ctx.cmp_expr().map((e) => this.constStrKind(e));
+      if (ka && kb && ka !== kb) return this.operatorBefore(ctx as any, 1) === "==" ? "false" : "true";
+    }
     let out = parts[0];
     for (let i = 1; i < parts.length; i++) {
       const helper = this.operatorBefore(ctx as any, i) === "==" ? "safe_eq" : "safe_ne";
@@ -1619,6 +2494,7 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   }
 
   visitAdd_expr(ctx: Add_exprContext): string {
+    if (ctx.mult_expr().length > 1) this.enforceStringPlus(ctx);
     if (ctx.mult_expr().length > 1) { const folded = this.foldExactConst(ctx); if (folded !== null) return folded; }
     const parts = ctx.mult_expr().map((e) => this.visit(e));
     if (parts.length === 1) return parts[0];
@@ -1652,6 +2528,254 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   }
 
   /**
+   * v4/v5 call sites of a user function whose arguments are all const, by call id: 1 when they are, 2 when they are
+   * only if the CALLER's own call was (an argument is one of its untyped parameters). Emitted as `ctx.noteConstCalls`
+   * so a division on an untyped parameter can ask `ctx.callIsConst()`.
+   *
+   * TradingView (vprobe-plots3-2026-12 intp, intp2, intk, intm): an untyped parameter divides as an int only when the
+   * WHOLE call is const. One series or input argument makes every parameter non-const; v5 leaves out an argument whose
+   * parameter the body never reads, v4 does not; const-ness passes through nested calls, keyword arguments and (v5)
+   * defaults; a typed parameter and a method are never const.
+   */
+  protected constArgSites: Map<string, number> = new Map();
+
+  /**
+   * v1-v4 `rsi(x, y)` calls whose y is a float by its type (a float literal, `open`, `volume`, `close * 0.5`): the
+   * overload of the two averages from the first bar on. TradingView, _probes/r3rev-2026-12/ind2 r0_v1..v4: on its bar
+   * 0, rsi(close, open), rsi(close, volume), rsi(close, close * 0.5) and rsi(close, 14.5) are 100 - 100 / (1 + x / y);
+   * rsi(close, len / 2) with len = input(25) stays the length 12 (an int by type, see ta.rsi). The others are told
+   * apart at run time by their values.
+   */
+  protected floatYRsiSites: string[] = [];
+
+  /** The untyped parameters of the function being emitted, by name to position; null outside one. */
+  protected untypedParams: Map<string, number> | null = null;
+
+  /** Per user function whose body is being emitted, innermost last: its parameters by name to position and whether typed. */
+  protected paramFrames: Array<{ params: Map<string, { idx: number; typed: boolean; as: string }>; isMethod: boolean }> = [];
+
+  /** v4+ call sites of user functions with a read-through parameter: call id -> [const-argument bits, [bit, caller parameters needed]]. */
+  protected paramConstSites: Map<string, { mask: number; deps: Array<[number, number]> }> = new Map();
+
+  /** The parameter names of each user function whose body is being emitted, innermost last. */
+  protected fnParams: Set<string>[] = [];
+
+  /** Every user function definition, in script order, and the names declared as methods. */
+  protected functionDefs: any[] = [];
+  protected methodNames: Set<string> = new Set();
+  /** Merge key of each definition (see `mergedSpecs`), and the first definition with each key; built once per compile. */
+  protected mergeKeys: Map<any, string | null> | null = null;
+  protected firstWithKey: Map<string, any> | null = null;
+
+  /** The definitions of one name, in script order; indexed on first use (per compile). */
+  protected defsByName: Map<string, any[]> | null = null;
+  protected defsNamed(name: string): any[] {
+    if (!this.defsByName) {
+      this.defsByName = new Map();
+      for (const d of this.functionDefs) {
+        const n = d.id().getText();
+        const l = this.defsByName.get(n);
+        if (l) l.push(d); else this.defsByName.set(n, [d]);
+      }
+    }
+    return this.defsByName.get(name) ?? [];
+  }
+
+  protected collectFunctionDefs(root: ParseTree): void {
+    this.functionDefs = [];
+    this.defsByName = null;
+    this.mergeKeys = null;
+    this.firstWithKey = null;
+    this.methodNames = new Set();
+    const walk = (n: any): void => {
+      if (!n) return;
+      if (isRule(n, "Fun_def_singlelineContext") || isRule(n, "Fun_def_multilineContext")) {
+        this.functionDefs.push(n);
+        if (n.parent?.parent && isRule(n.parent.parent, "Method_def_stmtContext")) this.methodNames.add(n.id().getText());
+      }
+      const count = n.getChildCount?.() ?? 0;
+      for (let i = 0; i < count; i++) walk(n.getChild(i));
+    };
+    walk(root);
+  }
+
+  /** Per position, the parameter's name, whether it is typed (v4 parameters never are) and its default. A seam for v5's types. */
+  protected paramSpecs(head: Fun_headContext): Array<{ name: string; typed: boolean; init: any | null }> {
+    return this.paramNames(head).map((name) => ({ name, typed: false, init: null }));
+  }
+
+  /**
+   * v5, v6: TradingView merges user functions whose bodies are identical apart from parameter names (same parameter
+   * types and defaults too): every later one behaves as the FIRST, with the first one's parameter names (vprobe-bnp-2026-12:
+   * `fo(open) => open`, then `fl(low) => low` and `fn(n) => n`, all read `open` for a const argument). v4 and earlier do
+   * not merge. Methods and exported functions are left alone. Returns the parameter specs of the first definition, or null
+   * when this definition is not merged into an earlier one.
+   */
+  protected mergedSpecs(def: any): Array<{ name: string; typed: boolean; init: any | null }> | null {
+    if (this.version < 5 || !def || !def.fun_head) return null;
+    const keyOf = (d: any): string | null => {
+      if (this.methodNames.has(d.id().getText())) return null;
+      for (let a = d.parent; a; a = a.parent) if (isRule(a, "Export_stmtContext")) return null;
+      const names: string[] = this.paramNames(d.fun_head());
+      const out: string[] = [];
+      const walk = (n: any): void => {
+        const count = n.getChildCount?.() ?? 0;
+        if (count === 0) {
+          const t = String(n.getText());
+          const at = names.indexOf(t);
+          out.push(at >= 0 ? `$${at}` : t);
+          return;
+        }
+        for (let i = 0; i < count; i++) walk(n.getChild(i));
+      };
+      walk(d.fun_head());
+      out.push("=>");
+      for (let i = 0; i < d.getChildCount(); i++) {
+        const c = d.getChild(i);
+        if (c !== d.id() && c !== d.fun_head()) walk(c);
+      }
+      return out.join("\u0001");
+    };
+    if (!this.mergeKeys || !this.firstWithKey) {
+      const keys = new Map<any, string | null>();
+      const first = new Map<string, any>();
+      for (const d of this.functionDefs) {
+        const k = keyOf(d);
+        keys.set(d, k);
+        if (k !== null && !first.has(k)) first.set(k, d);
+      }
+      this.mergeKeys = keys;
+      this.firstWithKey = first;
+    }
+    const mine = this.mergeKeys.has(def) ? this.mergeKeys.get(def)! : keyOf(def);
+    if (mine === null) return null;
+    const first = this.firstWithKey.get(mine);
+    return first && first !== def ? this.paramSpecs(first.fun_head()) : null;
+  }
+
+  protected withUntypedParams<T>(head: Fun_headContext, body: () => T): T {
+    const outer = this.untypedParams;
+    this.untypedParams = null;
+    if (this.version >= 4 && this.truncatesConstIntDivision()) {
+      const m = new Map<string, number>();
+      this.paramSpecs(head).forEach((p, i) => { if (!p.typed && !m.has(p.name)) m.set(p.name, i); });
+      this.untypedParams = m.size ? m : null;
+    }
+    this.fnParams.push(new Set(this.paramNames(head)));
+    const params = new Map<string, { idx: number; typed: boolean; as: string }>();
+    const named = this.mergedSpecs((head as any).parent) ?? this.paramSpecs(head);
+    this.paramSpecs(head).forEach((p, i) => { if (!params.has(p.name)) params.set(p.name, { idx: i, typed: p.typed, as: named[i]?.name ?? p.name }); });
+    const fname: string | undefined = (head as any).parent?.id?.()?.getText();
+    this.paramFrames.push({ params, isMethod: !fname || this.methodNames.has(fname) });
+    try { return body(); } finally { this.untypedParams = outer; this.fnParams.pop(); this.paramFrames.pop(); }
+  }
+
+  /**
+   * 1 or 2 (see `constArgSites`) when every argument of this call to a user function is const, else 0.
+   * An argument is const when it is a const int expression, another literal, a const name, or an untyped parameter of
+   * the function this call sits in (which makes the answer depend on that function's own call).
+   */
+  protected constCallFlag(name: string, ctx: Fun_callContext): number {
+    const defs = this.defsNamed(name);
+    if (defs.length !== 1 || this.methodNames.has(name)) return 0;
+    const specs = this.paramSpecs(defs[0].fun_head());
+    const body = defs[0].fun_body_singleline?.() ?? defs[0].fun_body_multiline?.();
+    const used = new Set<string>();
+    const scan = (n: any): void => {
+      if (!n) return;
+      if (isRule(n, "IdContext")) used.add(n.getText().split(".")[0]);
+      const count = n.getChildCount?.() ?? 0;
+      for (let i = 0; i < count; i++) scan(n.getChild(i));
+    };
+    if (this.version >= 5) scan(body);
+
+    const aa = ctx.fun_actual_args();
+    const supplied = new Map<number, any>();
+    (aa?.pos_args() ? this.positionalArgs(aa.pos_args()!) : []).forEach((e: any, i: number) => supplied.set(i, e));
+    for (const k of aa?.kw_args()?.kw_arg() ?? []) {
+      const at = specs.findIndex((p) => p.name === k.id().getText());
+      if (at >= 0) supplied.set(at, k.arith_expr() ?? null);
+    }
+
+    let dependent = false;
+    const nameFn = (id: any): boolean => {
+      const n = id.getText();
+      if (this.untypedParams?.has(n)) { dependent = true; return true; }
+      return this.isConstIntName(id, new Set());
+    };
+    for (let i = 0; i < specs.length; i++) {
+      if (this.version >= 5 && !used.has(specs[i].name)) continue;
+      const e = supplied.get(i) ?? specs[i].init;
+      if (!e || !(isConstIntLiteral(e, nameFn) || isPlainLiteral(e))) return 0;
+    }
+    return dependent ? 2 : 1;
+  }
+
+  /** Does a parameter of this name read through to the built-in when its argument is const (see READ_THROUGH_V4)? */
+  protected readsThrough(name: string, typed: boolean): boolean {
+    return !!readThroughNames(this.version)?.has(name) && !(this.version === 5 && typed);
+  }
+
+  /**
+   * The const-argument record of one call to a user function with read-through parameters (see `paramConstSites`), or null.
+   * An argument is const when it is a literal, a const int expression, a const name (also a `var` never reassigned) or a
+   * parameter of the calling function that was itself given a const argument (decided at run time, `deps`).
+   */
+  protected paramConstRow(name: string, ctx: Fun_callContext): { mask: number; deps: Array<[number, number]> } | null {
+    const defs = this.defsNamed(name);
+    if (defs.length !== 1 || this.methodNames.has(name)) return null;
+    const specs = this.paramSpecs(defs[0].fun_head());
+    const named = this.mergedSpecs(defs[0]) ?? specs;
+    if (!specs.some((p, i) => this.readsThrough(named[i].name, p.typed))) return null;
+    const aa = ctx.fun_actual_args();
+    const supplied = new Map<number, any>();
+    (aa?.pos_args() ? this.positionalArgs(aa.pos_args()!) : []).forEach((e: any, i: number) => supplied.set(i, e));
+    for (const k of aa?.kw_args()?.kw_arg() ?? []) {
+      const at = specs.findIndex((p) => p.name === k.id().getText());
+      if (at >= 0) supplied.set(at, k.arith_expr() ?? null);
+    }
+    const caller = this.paramFrames[this.paramFrames.length - 1];
+    let need = 0;
+    const nameFn = (id: any): boolean => {
+      const n = id.getText();
+      const own = caller?.params.get(n);
+      if (own) {
+        if (caller.isMethod || (this.version === 5 && own.typed)) return false;
+        need |= 1 << own.idx;
+        return true;
+      }
+      return this.isConstIntName(id, new Set()) || this.isConstScalarName(id);
+    };
+    // The read-through needs EVERY argument of the call const, not just that parameter's: TradingView v6 reads the
+    // built-in for `f(int hour) => hour` called as f(7) (vprobe-final1 pt), but `clamp(float value, float low, float high)`
+    // called as clamp(seriesValue, 0.35, 2.75) uses its parameters (dataset capture, 2026-12-22).
+    let allNeed = 0;
+    for (let i = 0; i < specs.length; i++) {
+      const e = supplied.get(i) ?? specs[i].init;
+      if (!e) continue;
+      need = 0;
+      if (!(isConstIntLiteral(e, nameFn) || isPlainLiteral(e) || (isRule(unwrapAtom(e), "IdContext") && nameFn(unwrapAtom(e))))) return null;
+      allNeed |= need;
+    }
+    const row = { mask: 0, deps: [] as Array<[number, number]> };
+    specs.forEach((p, i) => {
+      if (!this.readsThrough(named[i].name, p.typed)) return;
+      if (!(supplied.get(i) ?? p.init)) return;
+      if (allNeed) row.deps.push([i, allNeed]); else row.mask |= 1 << i;
+    });
+    return row.mask || row.deps.length ? row : null;
+  }
+
+  /** A script-scope name bound once to a number, bool, string or colour literal and never reassigned (the non-int const names). */
+  protected isConstScalarName(id: any): boolean {
+    const name = id.getText();
+    if (this.fnParams.length && this.fnParams[this.fnParams.length - 1].has(name)) return false;
+    const decls = this.scopes.constDecls?.get(name) ?? [];
+    if (decls.length !== 1 || decls[0].scope !== null || !isPlainLiteral(decls[0].init)) return false;
+    return !this.scopes.mutated.has(name) && !(this.scopes.constAssigns?.get(name)?.length);
+  }
+
+  /**
    * "v5: Division of two const int values truncates (5/2 = 2). Any input,
    * simple, or series int keeps the remainder (2.5)." — the v6 migration
    * guide, describing v5, and TradingView's own log agrees: `5 / 2` logs 2,
@@ -1668,11 +2792,78 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   protected emitMultOp(left: string, op: string, right: string, ctx: Mult_exprContext, index: number): string {
     if (op === "/" && this.truncatesConstIntDivision()) {
       const operands = ctx.unary_expr();
-      if (operands.slice(0, index + 1).every(isConstIntLiteral)) {
+      const constName = (id: any): boolean => this.isConstIntName(id, new Set());
+      const chain = operands.slice(0, index + 1);
+      if (chain.every((o: any) => isConstIntLiteral(o, constName))) {
         return `Math.trunc(${left} / ${right})`;
+      }
+      // An untyped parameter (v4/v5) is const when the whole call is: decided at run time from the call site
+      // (probes vprobe-plots3-2026-12 intp, intp2).
+      if (this.untypedParams) {
+        let uses = false;
+        const paramName = (id: any): boolean => {
+          if (this.untypedParams!.has(id.getText())) { uses = true; return true; }
+          return this.isConstIntName(id, new Set());
+        };
+        if (chain.every((o: any) => isConstIntLiteral(o, paramName)) && uses) {
+          return `(ctx.callIsConst() ? Math.trunc(${left} / ${right}) : (${left} / ${right}))`;
+        }
       }
     }
     return `(${left} ${op} ${right})`;
+  }
+
+  /**
+   * Is the name `id` (a read at that position) a const int, for the integer-division rule? TradingView probes
+   * vprobe-plots-2026-12 intrule-v1..v6, intrule2-v1..v6 and intconst-{a,b,c}-v5/6 (FINDINGS section 7):
+   *
+   * - The name's declaration (script scope or local, the innermost visible one) must be a const-int expression,
+   *   through aliases and other const names.
+   * - v1-v4 ignore the declared type (`float x = 89` still divides as an int); v5 treats a declared `float` as a float.
+   * - `var`/`varip` count at v4 and v5, never reassigned.
+   * - v1-v4: any `:=` makes the name non-const. v5: a non-`var` name stays const through `:=` (or `+=`, `-=`, `*=`) of a const int
+   *   made directly in its own scope; a conditional one (inside an `if`/`for` block) makes it non-const.
+   * - A parameter is never const here (the call-site rule for untyped v4/v5 parameters is not implemented).
+   */
+  protected isConstIntName(id: any, seen: Set<any>): boolean {
+    const name = id.getText();
+    // A parameter of the function being emitted shadows any script-scope name (its const-ness is the call's).
+    if (this.fnParams.length && this.fnParams[this.fnParams.length - 1].has(name)) return false;
+    const at = id.start?.tokenIndex ?? -1;
+    const contains = (sp: any): boolean => sp !== null && sp !== undefined && at >= sp.start && at <= sp.stop;
+    const same = (a: any, b: any): boolean => a === b || (!!a && !!b && a.start === b.start && a.stop === b.stop);
+    let inner: any = null;
+    for (const sp of this.scopes.scopesOf.get(name) ?? []) {
+      if (contains(sp) && (!inner || (sp!.start >= inner.start && sp!.stop <= inner.stop))) inner = sp;
+    }
+    const decls = this.scopes.constDecls?.get(name) ?? [];
+    const decl = decls.find((d) => (inner ? same(d.scope, inner) : d.scope === null));
+    if (!decl) return false;
+    if (seen.has(decl)) return true;      // `r := r` refers to itself: it is const iff everything else assigned is
+    if (decl.mod && this.version < 4) return false;
+    if (this.version === 5 && decl.type === "float") return false;
+    seen.add(decl);
+    try {
+      const nameFn = (n: any): boolean => this.isConstIntName(n, seen);
+      if (!isConstIntLiteral(decl.init, nameFn)) return false;
+      for (const a of this.scopes.constAssigns?.get(name) ?? []) {
+        // Which declaration does this assignment write to: the innermost one visible at it.
+        let owner: any = null;
+        for (const d of decls) {
+          if (d.scope !== null && !(a.at >= d.scope.start && a.at <= d.scope.stop)) continue;
+          if (!owner || (d.scope !== null && (owner.scope === null || d.scope.start >= owner.scope.start))) owner = d;
+        }
+        if (owner !== decl) continue;
+        // Every compound operator keeps the name const like `:=` (v5, `c = 89; c += 2; c / 2` is 45, `c %= 50; c / 2` is 19,
+        // `c /= 2` is 44; vprobe-plots3-2026-12 cmpd, cdiv).
+        const keeps = a.plain || ["+=", "-=", "*=", "/=", "%="].includes(a.op);
+        if (this.version < 5 || decl.mod || !keeps || !same(a.scope, decl.scope)) return false;
+        if (!isConstIntLiteral(a.init, nameFn)) return false;
+      }
+      return true;
+    } finally {
+      seen.delete(decl);
+    }
   }
 
   /**
@@ -1799,8 +2990,169 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
 
   /** name → the expression an identifier of that name is replaced by. */
   protected inlinableGlobals: ReadonlyMap<string, any> = new Map();
+  /** per user function (Pine name), its single-assignment locals a security() expression may inline. */
+  protected inlinableLocals: ReadonlyMap<string, ReadonlyMap<string, any>> = new Map();
+  protected currentInlinableLocals: ReadonlyMap<string, any> | null = null;
+
+  /**
+   * a function's locals read inside its security() expression run in the requested
+   * context, as globals do. TradingView, v5 capture 5503e543: `getOHLCValues(length) => _o = open[length-1],
+   * _h = ta.highest(length) ... request.security(tickerid, 'D', OHLC.new(_o, _h, _l, _c))` plotted the daily
+   * open[4]/highest(5)/lowest(5); the engine read the chart's 15m values. Only locals bound once at the
+   * function body's top level, never `:=`, not var/varip, with an inlinable expression, and not a parameter.
+   */
+  protected collectInlinableLocals(root: ParseTree): Map<string, Map<string, any>> {
+    const out = new Map<string, Map<string, any>>();
+    const stateLocals = new Map<string, Set<string>>();
+    const mutatedLocals = new Map<string, Set<string>>();
+    const defs: any[] = [];
+    const findDefs = (n: any): void => {
+      if (!n) return;
+      if (isRule(n, "Fun_def_singlelineContext") || isRule(n, "Fun_def_multilineContext")) { defs.push(n); return; }
+      for (let i = 0; i < (n.getChildCount?.() ?? 0); i++) findDefs(n.getChild(i));
+    };
+    findDefs(root);
+    const seen = new Set<string>();
+    for (const def of defs) {
+      const fname = def.id().getText();
+      if (seen.has(fname)) { out.delete(fname); stateLocals.delete(fname); mutatedLocals.delete(fname); continue; }
+      seen.add(fname);
+      let params: string[] = [];
+      try { params = this.paramNames(def.fun_head()); } catch { continue; }
+      const cands = new Map<string, any>(); const bad = new Set<string>(); const loopVars = new Set<string>();
+      const assigned = new Set<string>(); // targets of `:=`
+      const walk = (n: any, nested: boolean): void => {
+        if (!n) return;
+        const kind = n.constructor?.name;   // read once: this walk runs over every function body
+        if (kind === "For_exprContext" || kind === "For_in_exprContext") {
+          // the counter / element names: `for i = 0 to 3`, `for [i, x] in a` (first identifiers before `=`/`in`)
+          for (let i = 0; i < (n.getChildCount?.() ?? 0); i++) {
+            const c: any = n.getChild(i);
+            if (isRule(c, "IdContext")) loopVars.add(c.getText());
+            else if (isRule(c, "Var_defContext") && isRule(c.parent, "For_exprContext")) loopVars.add(c.id().getText());
+            else if (isRule(c, "Ids_arrayContext")) for (const id of c.id?.() ?? []) loopVars.add(id.getText());
+          }
+        }
+        if (kind === "Var_defContext") {
+          const name = n.id?.()?.getText?.();
+          if (name) { if (cands.has(name) || nested || n.decl_mod?.() || isRule(n.parent, "For_exprContext")) bad.add(name); else cands.set(name, n); }
+        }
+        if (kind === "Var_defsContext") for (const id of n.id?.() ?? []) bad.add(id.getText());
+        if (kind === "Var_assignContext") { const name = n.id?.()?.getText?.(); if (name) assigned.add(name); }
+        const inner = nested || kind === "If_exprContext" || kind === "For_exprContext" || kind === "For_in_exprContext"
+          || kind === "While_exprContext" || kind === "Switch_exprContext";
+        for (let i = 0; i < (n.getChildCount?.() ?? 0); i++) walk(n.getChild(i), inner);
+      };
+      for (let i = 0; i < def.getChildCount(); i++) if (def.getChild(i) !== def.fun_head()) walk(def.getChild(i), false);
+      // v2 and v3 read a `:=`-reassigned local in the expression as its DECLARATION: the reassignments are not
+      // part of what is requested (TradingView vprobe-secfn-2026-12 b1-out sf_B_v2/v3: `e = close`,
+      // `e := nz(e[1]) * k + close * (1 - k)`, `g = e - close`, `security(tickerid, rz, g)` is 0 on every bar).
+      // v4 refuses such a read (`mutatedLocals`); v5 and v6 compute the whole body in the requested context.
+      const declOnly = this.version === 2 || this.version === 3;
+      const m = new Map<string, any>();
+      for (const [name, vd] of cands) {
+        if (bad.has(name) || params.includes(name) || (assigned.has(name) && !declOnly)) continue;
+        const expr = vd.arith_expr?.();
+        if (!expr || this.referencesIdentifier(expr, name) || !this.isInlinableExpression(expr)) continue;
+        m.set(name, expr);
+      }
+      if (m.size) out.set(fname, m);
+      // Every other local (not a parameter, not a loop counter) is state of the function's own run: see `stateLocals`.
+      const state = new Set<string>();
+      for (const name of [...cands.keys(), ...bad, ...assigned]) if (!m.has(name) && !params.includes(name) && !loopVars.has(name)) state.add(name);
+      if (state.size) stateLocals.set(fname, state);
+      const mut = new Set([...assigned].filter(n => !params.includes(n)));
+      if (mut.size) mutatedLocals.set(fname, mut);
+    }
+    this.stateLocals = stateLocals;
+    this.mutatedLocals = mutatedLocals;
+    return out;
+  }
+
+  /**
+   * Whether `node` reads a script-scope `:=` variable THROUGH the inlinable globals it is computed from
+   * (`g = e - close` with `e :=`). v2 to v4 refuse that in a security argument as they refuse `e` itself
+   * (TradingView vprobe-secfn-2026-12 b2-out sf_F_glob_v2/v3/v4).
+   */
+  protected readsMutableGlobalViaGlobals(node: any, seen = new Set<string>(), via = false): boolean {
+    if (!node) return false;
+    if (isRule(node, "IdContext")) {
+      const parent: any = node.parent;
+      if (isRule(parent, "Fun_callContext") && parent.id?.() === node) return false;
+      if (this.isKeywordArgumentName(node)) return false;
+      const name = this.rootName(node.getText());
+      if (this.shadowedAt(name, node)) return false;
+      if (via && this.scopes.mutated.has(name)) return true;
+      const def = this.inlinableGlobals.get(name);
+      if (def && !seen.has(name)) { seen.add(name); return this.readsMutableGlobalViaGlobals(def, seen, true); }
+      return false;
+    }
+    const count = node.getChildCount?.() ?? 0;
+    for (let i = 0; i < count; i++) if (this.readsMutableGlobalViaGlobals(node.getChild(i), seen, via)) return true;
+    return false;
+  }
+
+  /** Per user function (Pine name), its locals reassigned with `:=`. */
+  protected mutatedLocals: ReadonlyMap<string, ReadonlySet<string>> = new Map();
+  protected currentMutatedLocals: ReadonlySet<string> | null = null;
+
+  /**
+   * Whether `node` reads one of the current function's `:=`-reassigned locals, directly or (`viaLocals`) through
+   * the single-assignment locals it is computed from.
+   */
+  protected readsMutatedLocal(node: any, viaLocals: boolean, seen = new Set<string>()): boolean {
+    const mut = this.currentMutatedLocals;
+    if (!node || !mut) return false;
+    if (isRule(node, "IdContext")) {
+      const parent: any = node.parent;
+      if (isRule(parent, "Fun_callContext") && parent.id?.() === node) return false;
+      if (this.isKeywordArgumentName(node)) return false;
+      const name = this.rootName(node.getText());
+      if (mut.has(name)) return true;
+      const def = viaLocals ? this.currentInlinableLocals?.get(name) : undefined;
+      if (def && !seen.has(name)) { seen.add(name); return this.readsMutatedLocal(def, viaLocals, seen); }
+      return false;
+    }
+    const count = node.getChildCount?.() ?? 0;
+    for (let i = 0; i < count; i++) if (this.readsMutatedLocal(node.getChild(i), viaLocals, seen)) return true;
+    return false;
+  }
+
+  /**
+   * Per user function (Pine name), its locals that a security() expression cannot inline: bound with `:=`
+   * (v5/v6; v2/v3 inline the declaration, v4 refuses), `var`, a tuple, inside a block, self-referencing, or by a
+   * call that cannot be re-run in place (another request). TradingView computes the function body in the
+   * requested context, so such a local read in the expression is the REQUESTED context's value, one copy per
+   * call site (vprobe-secfn-2026-12 sf_A/sf_B/sf_D_direct v5/v6: `e := nz(e[1]) * k + close * (1 - k)` read in
+   * `request.security(syminfo.tickerid, "D", e - close)` is the daily state; the engine read the chart's hourly
+   * `e` inside the daily thunk). Such an expression runs the script in the requested context (`needsContextRun`),
+   * like one reading a global's state.
+   */
+  protected stateLocals: ReadonlyMap<string, ReadonlySet<string>> = new Map();
+  protected currentStateLocals: ReadonlySet<string> | null = null;
+
+  /** Whether `node` reads one of the current function's `stateLocals`, directly or through an inlinable local. */
+  protected readsStateLocal(node: any, seen = new Set<string>()): boolean {
+    const state = this.currentStateLocals;
+    if (!node || !state) return false;
+    if (isRule(node, "IdContext")) {
+      const parent: any = node.parent;
+      if (isRule(parent, "Fun_callContext") && parent.id?.() === node) return false;
+      if (this.isKeywordArgumentName(node)) return false;
+      const name = this.rootName(node.getText());
+      if (state.has(name)) return true;
+      const def = this.currentInlinableLocals?.get(name);
+      if (def && !seen.has(name)) { seen.add(name); return this.readsStateLocal(def, seen); }
+      return false;
+    }
+    const count = node.getChildCount?.() ?? 0;
+    for (let i = 0; i < count; i++) if (this.readsStateLocal(node.getChild(i), seen)) return true;
+    return false;
+  }
   /** >0 while the expression argument of a security() call is being emitted. */
   protected securityExprDepth = 0;
+  /** >0 while the expression of a security() call that runs the script in the requested context is emitted. */
+  protected contextThunkDepth = 0;
   /** >0 while an inlined global's expression is being emitted. */
   protected inlineDepth = 0;
   /** Inlinable globals declared by an input call that reads a series (`input(close)`), by declaration. */
@@ -1818,14 +3170,19 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
 
   protected visitSecurityExpression(e: ParseTree): string {
     this.securityExprDepth++;
-    try { return this.visit(e); } finally { this.securityExprDepth--; }
+    // A history base inside the requested expression runs in the requested context, inside the thunk: it must
+    // not be collected by an enclosing lazy ternary or v6 and/or and written ahead of it on the chart's bars.
+    const outerBases = this.lazyHistoryBases;
+    this.lazyHistoryBases = null;
+    try { return this.visit(e); } finally { this.securityExprDepth--; this.lazyHistoryBases = outerBases; }
   }
 
   /** The replacement for a read of an inlinable global, or null to emit it as is. */
   protected inlineGlobal(ctx: IdContext): string | null {
     if (this.securityExprDepth === 0) return null;
     const name = ctx.getText();
-    const def = this.inlinableGlobals.get(name);
+    const localDef = this.currentInlinableLocals?.get(name);
+    const def = localDef ?? this.inlinableGlobals.get(name);
     if (!def || this.expandingGlobals.has(name)) return null;
     // `src(...)` calls a function; a keyword argument's name is not a read.
     const parent: any = (ctx as any).parent;
@@ -1833,7 +3190,14 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     if (this.isKeywordArgumentName(ctx)) return null;
     // A parameter or local of an enclosing scope with this name wins.
     const at = ctx.start?.tokenIndex ?? -1;
-    if (this.scopes.scopesOf.get(name)?.some(sp => sp !== null && at >= sp.start && at <= sp.stop)) return null;
+    if (!localDef && this.scopes.scopesOf.get(name)?.some(sp => sp !== null && at >= sp.start && at <= sp.stop)) return null;
+    if (localDef && !(at > (localDef.stop?.tokenIndex ?? Infinity))) return null;
+    // In a thunk the script runs for in the requested context (`ctx.inContext`), a global built from that
+    // context's state is read as the run left it at its own statement, not recomputed at the call: the state
+    // may have changed in between (`det = ... and bar_index - last >= 3` then `if det` / `last := bar_index`
+    // before `request.security(..., det ? 1 : 0)`: recomputing read the updated `last`, always false).
+    // TradingView probe r4e4-2026-12 varctx: the requested `det` equals the chart's own `det` on the chart's TF.
+    if (!localDef && this.contextThunkDepth > 0 && this.readsContextState(def, this.contextStateGlobals, this.contextStateFunctions)) return null;
 
     const outerSuffix = this.expansionSuffix;
     this.expansionSuffix += `~L${ctx.start?.line || 0}:C${ctx.start?.column || 0}`;
@@ -1846,7 +3210,7 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
       // `m[1]` and `f(m)` (whose `x[1]` needs a series argument) have history.
       const inlined = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(js)
         ? js : `ctx.new_var("opsv2_inl_${this.anonCounter++}", ${js})`;
-      if (!this.inputGlobals.has(name)) return inlined;
+      if (localDef || !this.inputGlobals.has(name)) return inlined;
       // An input the host overrode keeps its value: read the global itself
       // (`name` is in `expandingGlobals` here, so this visit does not inline).
       return `(ctx.inputOverridden("${name}") ? ${this.visit(ctx)} : ${inlined})`;
@@ -2015,6 +3379,8 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
       if (!params.length) continue;
       const inside = new Map<string, number>(), outside = new Map<string, number>();
       const exprNodes = new Set<any>(); // the expression arguments of the security calls in the body
+      const locals = this.inlinableLocals.get(name);
+      const walkedLocals = new Set<string>();
       const walk = (n: any, inExpr: boolean): void => {
         if (!n || n === def.fun_head()) return;
         if (exprNodes.has(n)) inExpr = true;
@@ -2022,6 +3388,10 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
           const t = n.getText(), parent: any = n.parent;
           const callee = isRule(parent, "Fun_callContext") && parent.id?.() === n;
           const kwName = isRule(parent, "Kw_argContext") && parent.id?.() === n;
+          // A local the expression inlines is computed in the requested context, so the parameters it reads are too
+          // (TradingView, vprobe-secfn-2026-12 in2: `c = f_conf(_tf)` read in the expression re-derives `_tf`).
+          const local = inExpr && !callee && !kwName && !params.includes(t) ? locals?.get(t) : undefined;
+          if (local && !walkedLocals.has(t) && (n.start?.tokenIndex ?? -1) > (local.stop?.tokenIndex ?? Infinity)) { walkedLocals.add(t); walk(local, true); }
           if (!callee && !kwName && params.includes(t)) { const m = inExpr ? inside : outside; m.set(t, (m.get(t) ?? 0) + 1); }
         }
         if (isSecurity(n) && !inExpr) {
@@ -2033,7 +3403,11 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
         for (let i = 0; i < (n.getChildCount?.() ?? 0); i++) walk(n.getChild(i), inExpr);
       };
       for (let i = 0; i < def.getChildCount(); i++) walk(def.getChild(i), false);
-      const lazy = new Set(params.filter(p => (inside.get(p) ?? 0) > 0 && !(outside.get(p) ?? 0)));
+      // also a parameter read outside the expression. TradingView evaluates the
+      // argument in the requested context even then (v3 capture 09c5e88f: `reso(exp, use, res) => use ?
+      // security(tickerid, res, exp) : exp` plotted the 5h DEMA, the engine the chart's). Outside reads
+      // run the caller's thunk in the chart context (visitAtom).
+      const lazy = new Set(params.filter(p => (inside.get(p) ?? 0) > 0));
       if (lazy.size) { out.set(name, lazy); this.lazyParamOrder.set(name, params); }
     }
     return out;
@@ -2054,7 +3428,7 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     });
     const kw = aa.kw_args();
     if (kw) {
-      const entries = kw.kw_arg().map((a: any) => {
+      const entries = this.firstKwArgs(kw.kw_arg()).map((a: any) => {
         if (!lazy.has(a.id().getText()) || !a.arith_expr()) return this.visit(a);
         return `${this.visit(a.id())}: () => (${this.visitSecurityExpression(a.arith_expr())})`;
       });
@@ -2114,19 +3488,19 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   protected contextStateFunctions: ReadonlySet<string> = new Set();
 
   /** The script-scope name an identifier reads: `s` for `s.c`. */
-  private rootName(text: string): string {
+  protected rootName(text: string): string {
     const dot = text.indexOf(".");
     return dot < 0 ? text : text.slice(0, dot);
   }
 
   /** Whether an identifier is a parameter or local of an enclosing function/block rather than the global. */
-  private shadowedAt(name: string, idNode: any): boolean {
+  protected shadowedAt(name: string, idNode: any): boolean {
     const at = idNode.start?.tokenIndex ?? -1;
     return this.scopes.scopesOf.get(name)?.some(sp => sp !== null && at >= sp.start && at <= sp.stop) === true;
   }
 
   /** The user function a call names, if any (`f(...)`, or a method `x.f(...)`). */
-  private userCallee(call: any): string | null {
+  protected userCallee(call: any): string | null {
     const text: string = call.id?.()?.getText?.() ?? "";
     if (this.userFunctions.has(text)) return text;
     const last = text.slice(text.lastIndexOf(".") + 1);
@@ -2164,6 +3538,54 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     return false;
   }
 
+  /** Script-scope names built from inputs and literals alone: the same in every context. */
+  private contextConstants: Set<string> = new Set();
+
+  /** Namespaces whose members are constants: the same in every context. */
+  private static readonly CONSTANT_NAMESPACES = new Set([
+    "color", "math", "format", "size", "location", "shape", "plot", "display", "extend", "position", "text",
+    "barmerge", "xloc", "yloc", "line", "label", "scale", "order", "currency", "dayofweek", "alert", "font",
+  ]);
+
+  /**
+   * Whether an inlinable global's definition can give a different value in a requested context than on the chart:
+   * it reads a series, a script variable's state, or anything but literals, inputs and constants.
+   */
+  /** v1-v4 built-ins whose value is a function of their arguments alone: v5's `str.*` / `math.*` without the namespace. */
+  private static readonly PURE_V4_CALLS = new Set([
+    "tostring", "tonumber", "abs", "avg", "ceil", "floor", "round", "max", "min", "pow", "sqrt", "log", "log10", "exp",
+    "sign", "sin", "cos", "tan", "asin", "acos", "atan", "todegrees", "toradians", "iff", "nz", "na",
+  ]);
+
+  protected differsByContext(node: any, seen: Set<string>): boolean {
+    if (!node) return false;
+    if (isRule(node, "IdContext")) {
+      const parent: any = node.parent;
+      const isCallee = isRule(parent, "Fun_callContext") && parent.id?.() === node;
+      const text: string = node.getText();
+      if (isCallee) {
+        const ns = text.slice(0, Math.max(text.indexOf("."), 0));
+        if (text === "input" || ns === "input" || ns === "str" || ns === "math" || ns === "color" || ns === "array" || ns === "map" || ns === "matrix") return false;
+        // Before v5 the same functions had no namespace (`tostring`, `abs`, ...), and no user function can take a built-in's name there.
+        if (this.version < 5 && !this.userFunctions.has(text) && V1ToJsVisitor.PURE_V4_CALLS.has(text)) return false;
+        return true;
+      }
+      if (this.isKeywordArgumentName(node)) return false;
+      if (text === "na" || text === "true" || text === "false") return false;
+      const name = this.rootName(text);
+      if (!this.shadowedAt(name, node)) {
+        if (this.contextConstants.has(name)) return false;
+        const def = this.inlinableGlobals.get(name);
+        if (def) return seen.has(name) ? false : this.differsByContext(def, new Set([...seen, name]));
+      }
+      const dot = text.indexOf(".");
+      return !(dot > 0 && V1ToJsVisitor.CONSTANT_NAMESPACES.has(text.slice(0, dot)));
+    }
+    const count = node.getChildCount?.() ?? 0;
+    for (let i = 0; i < count; i++) if (this.differsByContext(node.getChild(i), seen)) return true;
+    return false;
+  }
+
   protected collectContextState(root: ParseTree): void {
     const defs = new Map<string, any[]>();
     const fnDefs = new Map<string, any>();
@@ -2198,13 +3620,46 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
       if (this.scopes.mutated.has(name)) { state.add(name); continue; }
       // `var x = low`: the first bar's value, held. `var x = 0` never reassigned is a constant.
       if (list.some(d => d.decl_mod?.() && this.readsSeries(d.arith_expr?.()))) state.add(name);
+      // `x = request.security(...)`: read inside another request, x is that request made FROM the requested
+      // context (a nested request), not the chart's value.
+      else if (list.some(d => this.containsRequestCall(d.arith_expr?.()))) state.add(name);
+      // `[m, s, h] = ta.macd(close, 12, 26, 9)`: a tuple is never inlined, so a request reading `m` must run the
+      // script in the requested context to get that context's `m` (TradingView: `request.security(t, "D", m)` is
+      // the daily MACD; the engine read the chart's hourly `m`. Probes _probes/r4e3-2026-12/p5, v3-v6 built-in
+      // tuples, v1-v6 a user function's tuple).
+      else if (list.some(d => isRule(d, "Var_defsContext") && this.differsByContext(d.arith_expr?.(), new Set([name])))) state.add(name);
+      // `a = array.from(x, y)`, `m = array.min(a)`: a reference-making call is never inlined either, so the same
+      // holds (TradingView: `request.security(t, "180", m)` is the minimum of the 3-hour values; probes
+      // _probes/r4e3-2026-12/p6, v4-v6).
+      else if (!this.inlinableGlobals.has(name) && list.length === 1 && isRule(list[0], "Var_defContext")
+          && !list[0].decl_mod?.() && /\b(array|matrix|map)\.[a-z_]+\s*\(/.test(list[0].arith_expr?.()?.getText?.() ?? "")
+          && this.differsByContext(list[0].arith_expr?.(), new Set([name]))) state.add(name);
     }
     // Everything computed from that state: a function reading it, a global defined from it
     // that is not inlined (a tuple, a call that cannot be re-run in place).
+    // A user function whose body reads a script-level global that a security() expression inlines runs in the
+    // requested context too (TradingView, vprobe-open-2026-12 e5_fn_v1..v6: `f() => g > 0 ? 1 : -1` inside
+    // security() equals the inlined `g > 0 ? 1 : -1`).
+    // Only a global whose value differs between contexts counts: one computed from inputs and literals alone
+    // reads the same in the requested context, and running the whole script there would also re-run its own
+    // security() calls with the requested context's `timeframe.in_seconds()` and the like.
+    const fnState = new Set<string>(state);
+    // Globals built from inputs and literals alone (`len = input.int(9)`, `n = mode == "a" ? 1 : 2`) are the same everywhere.
+    this.contextConstants = new Set();
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const [name, list] of defs) {
+        if (this.contextConstants.has(name) || state.has(name) || this.scopes.mutated.has(name) || list.length !== 1) continue;
+        const d = list[0];
+        if (d.decl_mod?.() || !isRule(d, "Var_defContext") || this.differsByContext(d.arith_expr?.(), new Set([name]))) continue;
+        this.contextConstants.add(name); grew = true;
+      }
+    }
+    for (const [name, def] of this.inlinableGlobals) if (this.differsByContext(def, new Set([name]))) fnState.add(name);
     for (let grew = true; grew;) {
       grew = false;
       for (const [name, def] of fnDefs) {
-        if (!fns.has(name) && this.readsContextState(def, state, fns)) { fns.add(name); grew = true; }
+        if (!fns.has(name) && this.readsContextState(def, fnState, fns)) { fns.add(name); grew = true; }
       }
       for (const [name, list] of defs) {
         if (state.has(name) || this.inlinableGlobals.has(name)) continue;
@@ -2213,10 +3668,35 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     }
     this.contextStateGlobals = state;
     this.contextStateFunctions = fns;
+
+    // Functions that read a script-scope `:=` variable (through other functions too), for the v2-v4
+    // refusal of such a call inside security().
+    const mutable = new Set<string>(this.scopes.mutated);
+    const readers = new Set<string>();
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const [name, def] of fnDefs) {
+        if (!readers.has(name) && this.readsContextState(def, mutable, readers)) { readers.add(name); grew = true; }
+      }
+    }
+    this.mutableReadingFunctions = readers;
   }
+
+  /** Whether `node` contains a `request.security` / `security` / `request.security_lower_tf` call. */
+  private containsRequestCall(node: any): boolean {
+    if (!node) return false;
+    if (isRule(node, "Fun_callContext") && /(^|\.)security$|^request\.security(_lower_tf)?$/.test(node.id?.()?.getText?.() ?? "")) return true;
+    const count = node.getChildCount?.() ?? 0;
+    for (let i = 0; i < count; i++) if (this.containsRequestCall(node.getChild(i))) return true;
+    return false;
+  }
+
+  /** User functions whose body reads a script-scope variable reassigned with `:=`. */
+  protected mutableReadingFunctions: ReadonlySet<string> = new Set();
 
   /** Whether a requested expression must be evaluated by running the script in the requested context. */
   protected needsContextRun(expr: ParseTree): boolean {
+    if (this.readsStateLocal(expr)) return true;
     if (this.contextStateGlobals.size === 0 && this.contextStateFunctions.size === 0) return false;
     return this.readsContextState(expr, this.contextStateGlobals, this.contextStateFunctions);
   }
@@ -2233,8 +3713,11 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
           && this.securityFunctions.has(n.id().getText())) return null;
     }
     // Its own id prefix: `Context.isOuterUserSeries` must not treat this as a
-    // user variable read from inside a function (per-call-site history).
-    const key = `"opsv2_builtin_hist_${this.anonCounter++}"`;
+    // user variable read from inside a function. The built-in's name follows a `$`:
+    // inside a function some built-ins keep per-call-site history and some do not
+    // (`Context.isCallSiteBuiltin`).
+    const name = /^ctx\.call\("([A-Za-z_][A-Za-z0-9_.]*)@/.exec(base)![1];
+    const key = `"opsv2_builtin_hist_${this.anonCounter++}$${name}"`;
     const tmp = `${this.PREFIX}hist_${this.anonCounter++}`;
     this.globalPrelude.push(`const ${tmp} = ctx.new_var(${key}, ${base});`);
     return { tmp, key };
@@ -2250,11 +3733,70 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   /** Records `base[n]` in a function body when `base` is a script-scope variable, see `outerReads`. */
   private noteOuterRead(ctx: Sqbr_exprContext, base: string): void {
     if (!this.outerReads || this.fnDepth === 0) return;
-    const name = ctx.atom().id?.()?.getText();
-    if (!name || !this.scopes.declared.has(name) || this.scopes.functionScoped.has(name)) return;
+    const idNode = ctx.atom().id?.();
+    const name = idNode?.getText();
+    // A built-in bar series read in a function body keeps per-call-site history where `Context.isCallSiteBuiltin`
+    // says so, recorded on every call like a script variable's, even when the read sits in a branch the call skips.
+    if (name && !this.scopes.declared.has(name) && /^(?:bar_index|n|open|high|low|close|volume|time)$/.test(name)) {
+      this.noteOuterOffset(base, ctx);
+      return;
+    }
+    if (!name || !this.scopes.declared.has(name)) return;
+    // A local or parameter of an enclosing function shadows it HERE; the same name declared inside some OTHER
+    // function does not (`method eB(box[] b)` elsewhere left `b[i]` in drawVOB unrecorded, so a read that first
+    // ran on bar 626 found no history: RE10041 on TradingView-accepted code, probes _probes/r3a-2026-12/e6).
+    if (this.scopes.functionScoped.has(name) && (!this.isScriptScopeName(name) || this.shadowedAt(name, idNode))) return;
+    this.noteOuterOffset(base, ctx);
+  }
+
+  /** Adds `js` to the function's entry records with the deepest literal offset read (1000 when computed). */
+  private noteOuterOffset(js: string, ctx: Sqbr_exprContext): void {
+    if (!this.outerReads || this.fnDepth === 0) return;
     const text = ctx.arith_expr()?.getText() ?? "";
     const offset = /^\d+$/.test(text) ? Number(text) : 1000;
-    this.outerReads.set(base, Math.max(this.outerReads.get(base) ?? 0, offset));
+    this.outerReads.set(js, Math.max(this.outerReads.get(js) ?? 0, offset));
+  }
+
+  /**
+   * Is the variable `name`, read with `[]` at `at`, declared in an enclosing local block (an `if`/`else`
+   * or `switch` branch) rather than at script scope? Such a variable's history belongs to its block: it
+   * moves on only when the block runs, so `x[1]` is its value the previous time the block ran, not on the
+   * previous bar (TradingView probe _probes/r3h-2026-12/b2, v2 to v6: `if bar_index % 7 == 0` / `x =
+   * bar_index` / `nz(x[1])` gives the bar index 7 bars back, and `label.delete(lbl[1])` in a block deletes
+   * the block's previous label). A function body's own locals are the same, per call: in a function called
+   * only now and then, `x[1]` is the previous call's value (b4, v3 to v6, the call in an `if`; v1/v2 evaluate
+   * a call in `?:` on every bar, so there it is the previous bar's either way). Loop bodies are not counted:
+   * `z = bar_index * 10 + i` / `z[1]` in a `for` body is the previous bar's last iteration (b4, v3 to v6), which
+   * is what the bar-indexed series gives.
+   */
+  protected declaredInLocalBlock(at: any, name: string): boolean {
+    const pos: number = at.start?.tokenIndex ?? 0;
+    for (let up = at.parent; up; up = up.parent) {
+      if (!isRule(up, "Local_stmts_listContext")) continue;
+      if (!this.blockDeclares(up, name, pos)) continue;
+      // local_stmts_list < local_stmts_multiline < fun_body_multiline < stmts_block < the construct.
+      let owner = up.parent?.parent?.parent;
+      if (isRule(owner, "Stmts_blockContext")) owner = owner.parent;
+      return isRule(owner, "If_exprContext") || isRule(owner, "Switch_caseContext") || isRule(owner, "Fun_def_multilineContext");
+    }
+    return false;
+  }
+
+  /** Does the block `list` declare `name` (a plain, typed, `var` or tuple declaration) before token `pos`? */
+  private blockDeclares(list: any, name: string, pos: number): boolean {
+    const n = list.getChildCount?.() ?? 0;
+    for (let i = 0; i < n; i++) {
+      const stmt = list.getChild(i);
+      const contents = stmt?.local_stmt_content?.() ?? [];
+      for (const c of contents) {
+        if ((c.start?.tokenIndex ?? 0) > pos) return false;
+        const def = c.var_def?.();
+        if (def && def.id?.()?.getText?.() === name) return true;
+        const defs = c.var_defs?.();
+        if (defs && (defs.ids_array?.()?.id?.() ?? []).some((x: any) => x.getText() === name)) return true;
+      }
+    }
+    return false;
   }
 
   visitSqbr_expr(ctx: Sqbr_exprContext): string {
@@ -2262,6 +3804,12 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     const idxExpr = ctx.arith_expr();
 
     if (idxExpr) {
+      // TradingView RE10008, raised before bar 0 for a LITERAL offset past the history limit (5000 in v1-v3,
+      // 10000 from v4; probes vprobe-errorsE-2026-12). A computed offset is checked at run time.
+      const literalBack = /^\d+$/.test(idxExpr.getText()) ? Number(idxExpr.getText()) : 0;
+      const historyLimit = this.version <= 3 ? 5000 : 10000;
+      if (literalBack > historyLimit)
+        throw new Error(`The script attempts to reference historical data that is too far from the current bar (${literalBack} bars back). The history-referencing length for the expression must be a value between 0 and ${historyLimit}.`);
       const index = this.visit(idxExpr);
       
       // 1. Is the EMITTED base a bare JavaScript identifier?
@@ -2287,10 +3835,13 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
       if (lazyRead) return `ctx.get(${base}, ${index}, "${lazyRead[1]}")`;
 
       if (isSimpleId) {
+        this.historyReads.add(base);
         this.noteOuterRead(ctx, base);
         // Standard variable history lookup: close[1]
         // We pass the base string as the exact key (e.g., "opsv2_close") 
         // because Context.vars registers them under this exact name.
+        const pineName = ctx.atom().id?.()?.getText?.();
+        if (pineName && this.declaredInLocalBlock(ctx, pineName)) return `ctx.get(${base}, ${index}, "${this.seriesKey(base)}", true)`;
         return `ctx.get(${base}, ${index}, "${this.seriesKey(base)}")`;
       } else {
         // Complex expression history lookup: (close > open)[1] or sma(close, 14)[1]
@@ -2300,16 +3851,22 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
         // object as it was n bars ago, `(obj[n]).field`, from the object
         // variable's own history (checked with Pine Logs:
         // dev-docs/tv-parity/_probes/udt-cond-formats/tv-run).
-        const fieldRead = /^((?:ctx\.field\()+)([A-Za-z_$][A-Za-z0-9_$]*)((?:, "[A-Za-z0-9_$]+"\))+)$/.exec(base);
+        const fieldRead = /^((?:ctx\.field\()+)([A-Za-z_$][A-Za-z0-9_$]*)((?:, "[A-Za-z0-9_$]+"(?:, "[A-Za-z0-9_$]+")?\))+)$/.exec(base);
         if (fieldRead) {
           const root = fieldRead[2];
-          return `${fieldRead[1]}ctx.get(${root}, ${index}, "${this.seriesKey(root)}")${fieldRead[3]}`;
+          this.historyReads.add(root);
+          // The CURRENT object must not be na (RE10041, probe b9_hfna_v5): `base` is evaluated for that check
+          // alone. The object n bars back may be (b9_histfield_v5: na, no error), so that read is lenient.
+          return `(${base}, ${fieldRead[1].replace(/ctx\.field\(/g, "ctx.fieldHist(")}ctx.get(${root}, ${index}, "${this.seriesKey(root)}")${fieldRead[3]})`;
         }
         const anonId = `"opsv2_anon_expr_${this.anonCounter++}"`;
         // v1 predates `if` blocks, so its series is written wherever it runs.
         if (this.version === 1) return `ctx.get(ctx.new_var(${anonId}, ${base}), ${index}, ${anonId})`;
         const builtin = this.hoistBuiltinHistory(ctx, base);
-        if (builtin) return `ctx.get(${builtin.tmp}, ${index}, ${builtin.key})`;
+        if (builtin) {
+          this.noteOuterOffset(builtin.tmp, ctx);
+          return `ctx.get(${builtin.tmp}, ${index}, ${builtin.key})`;
+        }
         const hoisted =this.hoistHistoryBase(ctx, base, anonId);
         if (hoisted) {
           // The hoisted write covers the bars the body does not run. Where the body DOES run, the
@@ -2346,6 +3903,8 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
       // requested context, as a series of its own so `p[n]` has that context's history.
       if (this.securityExprDepth > 0 && this.currentLazyParams?.has(t) && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(js))
         return `ctx.lazySeries("opsv2_lazy_${this.fnScope[this.fnScope.length - 1] ?? ""}_${t}", ${js})`;
+      if (this.securityExprDepth === 0 && this.currentLazyParams?.has(t) && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(js))
+        return `ctx.lazySeries("opsv2_lazy_out_${this.fnScope[this.fnScope.length - 1] ?? ""}_${t}", ${js})`;
       return js;
     }
     if (ctx.literal()) return this.visit(ctx.literal()!);
@@ -2354,9 +3913,336 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   }
 
 
+  /**
+   * A `:=`-reassigned variable that something series decides is "series" (MG §"Mutable variables are always series"
+   * at v6; TradingView applies the same qualifier from v2), so it is refused where a "simple int" length is
+   * required. Texts per version from probes c1_v2..v6_series.
+   */
+  protected enforceSimpleLength(callee: string, ctx: Fun_callContext): void {
+    const params = simpleLengthParams(this.version, callee);
+    if (!params || this.userFunctions.has(callee)) return;
+    const aa = ctx.fun_actual_args();
+    const pos = aa?.pos_args() ? this.positionalArgs(aa.pos_args()!) : [];
+    const kw = aa?.kw_args()?.kw_arg() ?? [];
+    for (const [index, name] of params) {
+      const arg: any = pos[index] ?? kw.find(a => a.id().getText() === name)?.arith_expr();
+      const n = arg && unwrap(arg);
+      // v6 ta.rci: any series length is refused, a variable declared from a series value or the expression itself
+      // (TradingView compile, _probes/r3rev2-2026-12/rci: `n = bar_index % 2 == 0 ? 10 : 11` then ta.rci(close, n),
+      // and the same written inline; input.int compiles). Its window cannot follow a length that changes by bar.
+      if (n && callee === "ta.rci" && this.version >= 6 && isSeriesByDeclaration(n, this.scopes))
+        throw this.err(ctx, `Cannot call "${callee}" with argument "${name}"="${n.getText()}". An argument of "series int" type was used but a "simple int"  is expected.(CE10123)`);
+      if (!n || ruleName(n) !== "IdContext") continue;
+      const id = n.getText();
+      // `mutated` is script scope: a parameter or local of the same name is a different variable.
+      if (!seriesMutated(this.scopes).has(id) || this.scopes.functionScoped.has(id)) continue;
+      const v = this.version;
+      throw this.err(ctx,
+        v === 2 ? `Cannot call \`${callee}\` with arguments (series, series__integer); available overloads: ${callee}(series, integer) => series`
+        : v === 3 ? `Cannot call \`${callee}\` with arguments (series, series[integer]); available overloads: ${callee}(series, integer) => series`
+        : v === 4 ? `Cannot call '${callee}' with '${name}'=series[integer]. The argument should be of type: integer`
+        : v === 5 ? `Cannot call '${callee}' with argument '${name}'='${id}'. An argument of 'series int' type was used but a 'simple int' is expected.`
+        : `Cannot call "${callee}" with argument "${name}"="${id}". An argument of "series int" type was used but a "simple int"  is expected.(CE10123)`);
+    }
+  }
+
+  /**
+   * v1-v3 `sma(src, length)` takes an `integer` length: a series length is a compile error, and so is a
+   * literal `na` in v1/v2 (v3 accepts `na` and fails at run time, RE10003). Texts from probes
+   * vprobe-errorsE-2026-12 (v1-sma-lendyn, v2/v3-sma-lenna, v3-sma-lendyn).
+   */
+  protected enforceSmaLength(callee: string, ctx: Fun_callContext): void {
+    if (callee !== "sma" || this.userFunctions.has(callee)) return;
+    const aa = ctx.fun_actual_args();
+    const pos = aa?.pos_args() ? this.positionalArgs(aa.pos_args()!) : [];
+    const kw = aa?.kw_args()?.kw_arg() ?? [];
+    const arg: any = pos[1] ?? kw.find(a => a.id().getText() === "length")?.arith_expr();
+    const n = arg && unwrap(arg);
+    if (!n) return;
+    const v = this.version;
+    const isNa = n.getText() === "na" && !this.scopes.bound.has("na");
+    let given: string | undefined;
+    if (isNa) given = v <= 2 ? "na" : undefined;
+    else if (isSeriesByDeclaration(n, this.scopes)) given = v === 3 ? "series[integer]" : "series__integer";
+    if (given) throw this.err(ctx, `Cannot call \`${callee}\` with arguments (series, ${given}); available overloads: ${callee}(series, integer) => series`);
+  }
+
+  /**
+   * Arguments TradingView refuses that the engine used to take (vprobe-tradesfix-2026-12, b1 cpo, closecmt, whenlong and
+   * b2r strna_a, timebb2, with the texts the captures hold; the ones marked in the report are completed from the pattern):
+   *   v2, v3  `strategy.close(id, qty = 1)`: close takes (id, when) only;
+   *   v4      `strategy.close("S", "S TP")`: the second argument is `when`, a bool, not the comment;
+   *   v5      `strategy.close("Buy", strategy.long)`: a direction is no `when`;
+   *   v5      `time("D", 0, 1)` and `timeframe_bars_back =`: `time` has no such arguments before v6;
+   *   v5, v6  `nz("zz", ...)`: nz takes numbers, bools and colours;
+   *   v1-v3   `na(<string>)`.
+   */
+  protected enforceCallArguments(callee: string, ctx: Fun_callContext): void {
+    if (this.userFunctions.has(callee)) return;
+    const v = this.version;
+    const aa = ctx.fun_actual_args?.();
+    const pos: any[] = aa?.pos_args() ? this.positionalArgs(aa.pos_args()!) : [];
+    const kw: any[] = aa?.kw_args()?.kw_arg() ?? [];
+    const named = (name: string): any => kw.find(a => a.id().getText() === name)?.arith_expr();
+    if (callee === "strategy.close") {
+      const qty = named("qty");
+      if (v <= 3 && qty) {
+        const kind = /^\d+$/.test(qty.getText()) ? "literal integer" : /^\d*\.\d+$/.test(qty.getText()) ? "literal float" : "series[float]";
+        throw this.err(ctx, v === 2 ? "Unknown argument `qty`;" : `Unknown argument \`qty\` of type ${kind};`);
+      }
+      const when = named("when") ?? pos[1];
+      if (v === 4 && when && this.isStringLiteral(when)) {
+        throw this.err(ctx, "Cannot call 'strategy.close' with 'when'=literal string. The argument should be of type: series[bool]");
+      }
+      if (v === 5 && when && /^strategy\.(long|short)$/.test(when.getText())) {
+        throw this.err(ctx, "Invalid argument 'when' in 'strategy.close' call");
+      }
+      const comment = named("comment") ?? pos[1];
+      if (v === 6 && comment && /^strategy\.(long|short)$/.test(comment.getText())) {
+        throw this.err(ctx, `Cannot call "strategy.close" with argument "comment"="${comment.getText()}". An argument of "const strategy_direction" type was used but a "series string"  is expected.(CE10123)`);
+      }
+    } else if (callee === "strategy.close_all" && v >= 2 && v <= 4 && pos[0] && this.isStringLiteral(pos[0])) {
+      // `strategy.close_all("EOD")`: `when` comes first and takes a bool up to v4 (v5 has a comment-first overload).
+      // TradingView texts, _probes/r3rev2-2026-12/closeall ca_v2, ca_v3, ca_v4.
+      throw this.err(ctx, v === 2 ? "Cannot call `strategy.close_all` with arguments (literal__string); available overloads: strategy.close_all(series__bool) => void"
+        : v === 3 ? "Cannot call `strategy.close_all` with arguments (literal string); available overloads: strategy.close_all(series[bool]) => void"
+        : "Cannot call 'strategy.close_all' with 'when'=literal string. The argument should be of type: series[bool]");
+    } else if (callee === "time") {
+      this.enforceTimeArguments(ctx, pos, named("timeframe_bars_back") !== undefined);
+    } else if (callee === "nz") {
+      this.enforceNzArguments(ctx, pos, kw);
+    } else if (callee === "na" && v <= 3) {
+      const src = pos[0];
+      if (pos.length === 1 && src && this.isStringTyped(src)) {
+        throw this.err(ctx, v === 3
+          ? "Cannot call `na` with arguments (const string); available overloads: na(float) => bool; na(series) => series[bool]; na(series[bool]) => series[bool]; na(series[color]) => series[bool];"
+          : `${v === 1 ? "Error: " : ""}Cannot call \`na\` with arguments (string); available overloads: na(float) => bool; na(series) => series__bool;`);
+      }
+    }
+  }
+
+  /** `time(tf, 0, 1)` and `timeframe_bars_back =` are v6 only (TradingView's text per version: vprobe-final1-2026-12 ce/). */
+  private enforceTimeArguments(ctx: Fun_callContext, pos: any[], hasBarsBack: boolean): void {
+    const v = this.version;
+    if (v >= 6) return;
+    const isInt = (a: any): boolean => /^\d+$/.test(a?.getText?.() ?? "");
+    const refused = pos.length >= 3 && isInt(pos[1]);
+    if (!refused && !hasBarsBack) return;
+    if (v === 5) {
+      if (hasBarsBack) throw this.err(ctx, "The 'time' function does not have an argument with the name 'timeframe_bars_back'");
+      throw this.err(ctx, `Cannot call 'time' with argument 'session'='${pos[1].getText()}'. An argument of 'literal int' type was used but a 'simple string' is expected.`);
+    }
+    if (v === 4) {
+      if (hasBarsBack) throw this.err(ctx, "Too much arguments");
+      const lines = [["session", pos[1]], ["timezone", pos[2]]].filter(([, a]) => isInt(a)).map(([n]) => `Cannot call 'time' with '${n}'=literal integer. The argument should be of type: string`);
+      throw this.err(ctx, lines.join("\n"));
+    }
+    const lit = (a: any): string => this.isStringLiteral(a) ? (v === 3 ? "literal string" : "literal__string") : isInt(a) ? (v === 3 ? "literal integer" : "literal__integer") : "series";
+    const given = hasBarsBack
+      ? [lit(pos[0]), v === 3 ? "timeframe_bars_back=literal integer" : "literal__integer"]
+      : pos.map(lit);
+    throw this.err(ctx, `${v === 1 ? "Error: " : ""}Cannot call \`time\` with arguments (${given.join(", ")}); available overloads: time(string, string) => series; time(string) => series`);
+  }
+
+  /**
+   * `nz` takes numbers, bools and colours: a string is refused with TradingView's text per version (vprobe-final1-2026-12
+   * ce/). A number source with a string replacement names only the replacement, its expected type the source's
+   * (vprobe-final2-2026-12 ce/ a4_nzcb, a4b_nzib).
+   */
+  private enforceNzArguments(ctx: Fun_callContext, pos: any[], kw: any[]): void {
+    const v = this.version;
+    const arg = (n: string, i: number): any => kw.find(a => a.id().getText() === n)?.arith_expr() ?? pos[i];
+    const src = arg(v >= 5 ? "source" : "x", 0);
+    if (!src) return;
+    const rep = arg(v >= 5 ? "replacement" : "y", 1);
+    const repString = !!rep && (this.isStringLiteral(rep) || this.isStringTyped(rep));
+    const srcString = this.isStringTyped(src);
+    if (!srcString && !repString) return;
+    // The type `nz` expected where the source is not a string: only the two probed spellings are refused.
+    let want4 = "integer", want5 = "simple int";
+    let srcKind: string | null = null;
+    if (!srcString) {
+      const o = this.classifyOperand(src);
+      if (!o || o.t !== "number") return;
+      if (o.q === "literal" && o.n === "int" && !o.fn) { srcKind = v === 3 ? "literal integer" : "literal__integer"; }
+      else if (o.q === "series" && o.n === "float") { want4 = "series[float]"; want5 = "series float"; srcKind = "series"; }
+      else return;
+    }
+    const qual = (a: any): string => this.isStringLiteral(a) ? "literal" : this.isConstStringName(a) ? "const" : "series";
+    const bare = (a: any): string => this.isStringLiteral(a) ? a.getText().slice(1, -1) : a.getText();
+    if (v >= 5) {
+      const line = (n: string, a: any): string => v === 6
+        ? `Cannot call "nz" with argument "${n}"="${bare(a)}". An argument of "${qual(a)} string" type was used but a "${want5}"  is expected.(CE10123)`
+        : `Cannot call 'nz' with argument '${n}'='${bare(a)}'. An argument of '${qual(a)} string' type was used but a '${want5}' is expected.`;
+      throw this.err(ctx, [...(srcString ? [line("source", src)] : []), ...(repString ? [line("replacement", rep)] : [])].join("\n"));
+    }
+    if (v === 4) {
+      const line = (n: string, a: any): string => `Cannot call 'nz' with '${n}'=${qual(a) === "series" ? "series[string]" : `${qual(a)} string`}. The argument should be of type: ${want4}`;
+      throw this.err(ctx, [...(srcString ? [line("x", src)] : []), ...(repString ? [line("y", rep)] : [])].join("\n"));
+    }
+    const kindOf = (a: any): string => {
+      if (this.isStringLiteral(a)) return v === 3 ? "literal string" : "literal__string";
+      return v === 3 ? "const string" : "string";
+    };
+    const given = [src, ...(rep ? [rep] : [])].map(a => this.isStringTyped(a) ? kindOf(a) : a === src && srcKind ? srcKind : /^\d+$/.test(a.getText()) ? (v === 3 ? "literal integer" : "literal__integer") : "series");
+    const overloads = v === 3
+      ? "nz(integer, integer) => integer; nz(float, float) => float; nz(color, color) => color; nz(bool, bool) => bool; nz(series[integer], series[integer]) => series[integer]; nz(series[bool], series[bool]) => series[bool]; nz(series[color], series[color]) => series[color]; nz(series, series) => series; nz(color) => color; nz(bool) => bool; nz(integer) => integer; nz(float) => float; nz(series[integer]) => series[integer]; nz(series[bool]) => series[bool]; nz(series[color]) => series[color]; nz(series) => series"
+      : "nz(integer, integer) => integer; nz(float, float) => float; nz(float, series) => series; nz(series, float) => series; nz(series, series) => series; nz(float) => float; nz(series) => series";
+    throw this.err(ctx, `${v === 1 ? "Error: " : ""}Cannot call \`nz\` with arguments (${given.join(", ")}); available overloads: ${overloads}`);
+  }
+
+  /**
+   * What `+` can tell about an operand: a string, a number or `na`, with the qualifier TradingView spells (`literal`,
+   * `const`, `input`, `series`; `?` for a string whose qualifier is unknown). Null when it is not provable, so nothing
+   * valid is refused. `fn` marks the result of a user function called with a literal: a literal at v1-v3, const at v4+.
+   */
+  protected classifyOperand(node: any, depth = 0): PlusOperand | null {
+    if (!node || depth > 4) return null;
+    const n = unwrap(node);
+    const kind = ruleName(n);
+    if (kind === "Add_exprContext" && n.mult_expr?.().length > 1) {
+      const ops = n.mult_expr();
+      let acc = this.classifyOperand(ops[0], depth + 1);
+      for (let i = 1; i < ops.length; i++) {
+        if (this.operatorBefore(n, i) !== "+") return null;
+        acc = this.combinePlus(acc, this.classifyOperand(ops[i], depth + 1));
+      }
+      return acc;
+    }
+    const text: string = n.getText?.() ?? "";
+    if (this.isStringLiteral(n)) return { t: "string", q: "literal" };
+    if (/^\d+$/.test(text)) return { t: "number", q: "literal", n: "int" };
+    if (/^(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?$|^\d+[eE][+-]?\d+$/.test(text)) return { t: "number", q: "literal", n: "float" };
+    if (kind === "Fun_callContext") {
+      if (n.call_suffix?.()?.length) return null;
+      const callee = n.id?.()?.getText?.() ?? "";
+      const aa = n.fun_actual_args?.();
+      const pos: any[] = aa?.pos_args() ? this.positionalArgs(aa.pos_args()!) : [];
+      if (this.userFunctions.has(callee)) {
+        // `g(x) => x` called with an int literal: only that shape is provable.
+        const defs = this.defsNamed(callee);
+        if (defs.length !== 1 || this.methodNames.has(callee) || pos.length !== 1 || (aa?.kw_args()?.kw_arg() ?? []).length) return null;
+        const params = this.paramNames(defs[0].fun_head());
+        const body = defs[0].fun_body_singleline?.();
+        if (params.length !== 1 || !body || body.getText().trim() !== params[0]) return null;
+        return /^\d+$/.test(pos[0].getText()) ? { t: "number", q: "literal", n: "int", fn: true } : null;
+      }
+      if (/^input(?:\.(?:int|float))?$/.test(callee) && pos.length >= 1) {
+        const first = pos[0].getText();
+        const num = callee === "input.int" ? "int" : callee === "input.float" ? "float" : /^\d+$/.test(first) ? "int" : /^\d*\.\d+$/.test(first) ? "float" : null;
+        return num && !(callee === "input.int" && !/^\d+$/.test(first)) ? { t: "number", q: "input", n: num } : null;
+      }
+      return null;
+    }
+    if (!/^[A-Za-z_]\w*$/.test(text)) return null;
+    if (text === "na") return this.scopes.bound.has("na") ? null : { t: "na", q: "literal" };
+    if (this.scopes.functionScoped.has(text)) return null;
+    if (!this.scopes.bound.has(text)) {
+      if (/^(?:open|high|low|close|volume|hl2|hlc3|ohlc4|hlcc4)$/.test(text)) return { t: "number", q: "series", n: "float" };
+      if (text === (this.version >= 4 ? "bar_index" : "n")) return { t: "number", q: "series", n: "int" };
+      return null;
+    }
+    if (this.isStringTyped(n)) return { t: "string", q: this.isConstStringName(n) ? "const" : "series" };
+    if (this.scopes.mutated.has(text)) return null;
+    const decls = this.scopes.constDecls?.get(text) ?? [];
+    if (decls.length !== 1 || decls[0].mod || decls[0].qual || decls[0].type || this.scopes.scopesOf.get(text)?.length !== 1) return null;
+    const init = this.classifyOperand(decls[0].init, depth + 1);
+    if (!init || init.t !== "number") return null;
+    return { t: "number", q: init.q === "literal" ? "const" : init.q, n: init.n };
+  }
+
+  /** The operand `a + b` has, where provable: a string when either side is one, its qualifier the weaker of the two. */
+  private combinePlus(a: PlusOperand | null, b: PlusOperand | null): PlusOperand | null {
+    if (a?.t !== "string" && b?.t !== "string") return null;
+    if (a?.t === "number" || b?.t === "number") return null;
+    const strong = (o: typeof a): boolean => o?.t === "string" ? o.q === "literal" || o.q === "const" : o?.t === "na";
+    const series = a?.q === "series" || b?.q === "series";
+    return { t: "string", q: series ? "series" : strong(a) && strong(b) ? "const" : "?" };
+  }
+
+  /**
+   * `+` between a string and a number is refused by every version, with `na` also at v1-v3 (TradingView,
+   * vprobe-final2-2026-12 ce/ b1..b21): v1-v3 name both operands and the overloads, v4-v6 name ONE argument: the
+   * number when it is a literal and the string is not, otherwise the string. Anything not provable is let through.
+   */
+  protected enforceStringPlus(ctx: Add_exprContext): void {
+    const ops = ctx.mult_expr();
+    let left = this.classifyOperand(ops[0]);
+    for (let i = 1; i < ops.length; i++) {
+      const right = this.classifyOperand(ops[i]);
+      if (this.operatorBefore(ctx as any, i) !== "+") { left = null; continue; }
+      if (left && right) this.refuseStringPlus(ctx, left, right, i === 1 ? ops[0] : null, ops[i]);
+      left = this.combinePlus(left, right);
+    }
+  }
+
+  private refuseStringPlus(ctx: Add_exprContext, l: PlusOperand, r: PlusOperand, lNode: any, rNode: any): void {
+    const v = this.version;
+    const str = l.t === "string" ? l : r.t === "string" ? r : null;
+    if (!str) return;
+    const other = str === l ? r : l;
+    if (other.t === "string") return;
+    if (other.t === "na" && v >= 4) return;
+    const mine = (o: typeof l): string | null => {
+      if (o.t === "na") return "na";
+      if (o.t === "string") {
+        if (o.q === "literal") return v === 3 ? "literal string" : "literal__string";
+        return o.q === "const" ? (v === 3 ? "const string" : "string") : null;
+      }
+      const base = o.n === "int" ? "integer" : "float";
+      if (o.q === "literal" || o.fn) return v === 3 ? `literal ${base}` : `literal__${base}`;
+      if (o.q === "const") return v === 3 ? `const ${base}` : base;
+      return o.q === "input" ? base : "series";
+    };
+    if (v <= 3) {
+      const a = mine(l), b = mine(r);
+      if (!a || !b) return;
+      const overloads = v === 3
+        ? "+(string, string) => string; +(const string, const string) => const string; +(integer, integer) => integer; +(float, float) => float; +(const integer, const integer) => const integer; +(const float, const float) => const float; +(integer, series[integer]) => series[integer]; +(series[integer], integer) => series[integer]; +(series[integer], series[integer]) => series[integer]; +(float, series) => series; +(series, float) => series; +(series, series) => series; +(integer) => integer; +(float) => float; +(const integer) => const integer; +(const float) => const float; +(series[integer]) => series[integer]; +(series) => series"
+        : "+(string, string) => string; +(integer, integer) => integer; +(bool, bool) => integer; +(float, float) => float; +(float, series) => series; +(series, float) => series; +(series__bool, series__bool) => series__integer; +(series__integer, series__integer) => series__integer; +(series, series) => series; +(bool) => integer; +(integer) => integer; +(float) => float; +(series__bool) => series__integer; +(series__integer) => series__integer; +(series) => series";
+      throw this.err(ctx, `${v === 1 ? "Error: " : ""}Cannot call \`operator +\` with arguments (${a}, ${b}); available overloads: ${overloads}`);
+    }
+    const numberBlamed = other.q === "literal" && !other.fn && str.q !== "literal";
+    const blamedOp = numberBlamed ? other : str;
+    const expectedOp = numberBlamed ? str : other;
+    const blamedIsRight = (blamedOp === r);
+    const node = blamedIsRight ? rNode : lNode;
+    if (!node) return;
+    const blamedKind = ((): string | null => {
+      if (blamedOp.t === "string") return blamedOp.q === "literal" ? "literal string" : blamedOp.q === "const" ? "const string" : blamedOp.q === "series" ? (v === 4 ? "series[string]" : "series string") : null;
+      return blamedOp.n === "int" ? (v === 4 ? "literal integer" : "literal int") : "literal float";
+    })();
+    const expectedKind = ((): string | null => {
+      if (expectedOp.t === "string") return expectedOp.q === "literal" || expectedOp.q === "const" ? "const string" : null;
+      const num = expectedOp.n === "int" ? (v === 4 ? "integer" : "int") : "float";
+      if (expectedOp.q === "series") return expectedOp.n === "int" ? (v === 4 ? "series[integer]" : "series int") : (v === 4 ? "series[float]" : "series float");
+      return `${expectedOp.q === "input" ? "input" : "const"} ${num}`;
+    })();
+    if (!blamedKind || !expectedKind) return;
+    const un = unwrap(node);
+    const text: string = un.getText();
+    const repr = this.isStringLiteral(un) ? text.slice(1, -1) : /^(?:\d+|[A-Za-z_]\w*)$/.test(text) ? text : null;
+    if (repr === null) return;
+    const argName = `expr${(blamedIsRight ? 1 : 0) + (v === 4 ? 1 : 0)}`;
+    if (v === 4) throw this.err(ctx, `Cannot call 'operator +' with '${argName}'=${blamedKind}. The argument should be of type: ${expectedKind}`);
+    if (v === 5) throw this.err(ctx, `Cannot call 'operator +' with argument '${argName}'='${repr}'. An argument of '${blamedKind}' type was used but a '${expectedKind}' is expected.`);
+    throw this.err(ctx, `Cannot call "operator +" with argument "${argName}"="${repr}". An argument of "${blamedKind}" type was used but a "${expectedKind}"  is expected.(CE10123)`);
+  }
+
+  /** A script string variable bound once to a string literal and never reassigned: TradingView calls it `const string`. */
+  private isConstStringName(node: any): boolean {
+    const text = node?.getText?.() ?? "";
+    if (!/^[A-Za-z_]\w*$/.test(text) || this.scopes.mutated.has(text)) return false;
+    const decls = this.scopes.constDecls?.get(text) ?? [];
+    return decls.length === 1 && !decls[0].mod && this.isStringLiteral(decls[0].init) && this.scopes.scopesOf.get(text)?.length === 1;
+  }
+
   // --- Function Calls with ID Tagging ---
   visitFun_call(ctx: Fun_callContext): string {
     const originalName = ctx.id().getText();
+    if (this.version < 5) this.enforceSimpleLength(originalName, ctx);
+    if (this.version < 4) this.enforceSmaLength(originalName, ctx);
+    this.enforceCallArguments(originalName, ctx);
 
     // study()/strategy() directives: record metadata instead of a normal call.
     if (originalName === "study" || originalName === "strategy") {
@@ -2369,6 +4255,7 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     }
     if (originalName === "strategy.entry" || originalName === "strategy.order") {
       this.enforceOrderDirection(originalName, ctx);
+      if (this.version >= 5) this.enforceNegativeQty(originalName, ctx);
     }
 
     // security(): its 3rd arg is an expression evaluated in the HTF context, so it
@@ -2404,6 +4291,10 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
       // says "Could not find function or function reference 'heikenashi'" (probe r6 p2).
       if (this.version >= 4 && originalName in BASE_REGISTRY) {
         throw this.err(ctx, `Could not find function or function reference '${originalName}'.`);
+      }
+      // `ta.rci` is v6-only: v5 says "Could not find function or function reference 'ta.rci'" (probe c5_v5_rci).
+      if (this.version === 5 && originalName === "ta.rci") {
+        throw this.err(ctx, `Could not find function or function reference '${originalName}'`);
       }
       throw this.err(
         ctx,
@@ -2452,7 +4343,47 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     // We only add the comma after transpiledName if there are actually arguments to pass.
     const finalArgsPart = args ? `, ${args}` : "";
 
+    if (isUserDefined && this.version <= 3) this.enforceNoKeywordArguments(originalName, ctx);
+
+    if (isUserDefined && this.version >= 4 && this.truncatesConstIntDivision()) {
+      const flag = this.constCallFlag(originalName, ctx);
+      if (flag) this.constArgSites.set(callId, flag);
+    }
+    if (isUserDefined && this.version >= 4) {
+      const row = this.paramConstRow(originalName, ctx);
+      if (row) this.paramConstSites.set(callId, row);
+    }
+    if (!isUserDefined && originalName === "rsi" && this.version <= 4) {
+      const aa = ctx.fun_actual_args();
+      const pos = aa?.pos_args() ? this.positionalArgs(aa.pos_args()!) : [];
+      const y = pos[1] ?? aa?.kw_args()?.kw_arg().find((k: any) => k.id().getText() === "length")?.arith_expr();
+      if (y && isProvablyFloat(y, this.scopes)) this.floatYRsiSites.push(callId);
+    }
+
     return `ctx.call(${callId}, ${transpiledName}${finalArgsPart})`;
+  }
+
+  /**
+   * v1-v3 refuse a keyword argument to a user function: `f(a = 89)` is "Cannot call `anonym_function_0` with arguments
+   * (a=literal integer)" at v3, without the names and with `__` for spaces at v2 and v1 (TradingView, vprobe-plots3-2026-12
+   * intk-v1..v3; the first line only). The function's number is its definition index.
+   */
+  protected enforceNoKeywordArguments(name: string, ctx: Fun_callContext): void {
+    const aa = ctx.fun_actual_args();
+    if (!aa?.kw_args()) return;
+    const at = this.functionDefs.findIndex((d) => d.id().getText() === name);
+    const typeOf = (e: any): string => {
+      const t = String(e.getText());
+      return /^\d+$/.test(t) ? "literal integer" : /^\d*\.\d*$/.test(t) ? "literal float"
+        : /^(true|false)$/.test(t) ? "literal bool" : /^["']/.test(t) ? "literal string" : "series float";
+    };
+    const shape = (t: string): string => this.version === 3 ? t : t.replace(" ", "__");
+    // Positional arguments come first in the grammar, then the keyword ones.
+    const parts = [
+      ...(aa.pos_args() ? this.positionalArgs(aa.pos_args()!) : []).map((e: any) => shape(typeOf(e))),
+      ...aa.kw_args()!.kw_arg().map((k: any) => `${this.version === 3 ? `${k.id().getText()}=` : ""}${shape(typeOf(k.arith_expr()))}`),
+    ];
+    throw this.err(ctx, `Cannot call \`anonym_function_${Math.max(at, 0)}\` with arguments (${parts.join(", ")});`);
   }
 
   /**
@@ -2479,24 +4410,31 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     // wrote. v5 routes `request.security_lower_tf` through here as well, and
     // labelling both "security" made a runtime error name the wrong one.
     const callId = `"${ctx.id().getText()}${this.getLocId(ctx)}"`;
-    const transpiledName = this.visit(ctx.id());
+    // Through the registry, like every other built-in callee: v1-v4 keep functions and
+    // variables apart, so `security = input("NYA")` then `security(security, "", close)` is
+    // legal (TradingView ran it), and the sandbox binding is the script's string.
+    const calleeName = ctx.id().getText();
+    const transpiledName = this.registry[calleeName] && !this.userFunctions.has(calleeName)
+      ? `ctx.builtin(${JSON.stringify(calleeName)})` : this.visit(ctx.id());
     const aa = ctx.fun_actual_args();
 
     const pos = aa?.pos_args();
     const exprs = pos ? this.positionalArgs(pos) : [];
     const parts = exprs.map((e, i) => {
+      if (i === 1) return this.chartPeriodIfNested(ctx, e, this.visit(e));
       if (i !== 2) return this.visit(e);
       return this.securityThunk(e); // positional `expression`
     });
 
     const kwArgs = aa?.kw_args();
     if (kwArgs) {
-      const entries = kwArgs.kw_arg().map(a => {
+      const entries = this.firstKwArgs(kwArgs.kw_arg()).map(a => {
         const key = this.visit(a.id());
         const valueCtx = a.arith_expr() ?? a.arith_exprs()!;
         // The same deferral rule, applied to the keyword spelling.
         const deferred = a.id().getText() === "expression"
           ? this.securityThunk(valueCtx)
+          : ["timeframe", "resolution"].includes(a.id().getText()) ? this.chartPeriodIfNested(ctx, valueCtx, this.visit(valueCtx))
           : this.visit(valueCtx);
         return `${key}: ${deferred}`;
       });
@@ -2504,18 +4442,285 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     }
 
     const argsPart = parts.length ? `, ${parts.join(", ")}` : "";
-    return `ctx.call(${callId}, ${transpiledName}${argsPart})`;
+    const call = `ctx.call(${callId}, ${transpiledName}${argsPart})`;
+    if (!this.unusedSecurityCalls.has(ctx)) this.noteStaticRequestSite(ctx, exprs, kwArgs?.kw_arg() ?? []);
+    // An unused request skips the runtime's timeframe check (see `collectUnusedSecurityCalls`).
+    return this.unusedSecurityCalls.has(ctx) ? `ctx.unusedRequest(() => ${call})` : call;
+  }
+
+  /**
+   * v1-v5: the timeframe `timeframe.period` (`period`) of a request written inline in another request's expression is
+   * the CHART's, as for a request reached through a global (Context.asOnChart, which records what a site asked for on
+   * the chart; an inline nested site never runs there). TradingView, _probes/r3rev2-2026-12/nested (BINANCE:BTCUSDT 1h):
+   * `security(tickerid, "D", security(tickerid, period, time))` equals the same through a global on every bar in v1 to
+   * v6 (v3-v5: the last 1h bar's time of the day before; v6 reads the "D" context's own period there).
+   */
+  protected chartPeriodIfNested(call: Fun_callContext, arg: any, js: string): string {
+    if (this.version >= 6 || !["timeframe.period", "period"].includes(arg.getText())) return js;
+    for (let up: any = call.parent; up; up = up.parent) {
+      if (isRule(up, "Fun_def_singlelineContext") || isRule(up, "Fun_def_multilineContext")) return js;
+      if (isRule(up, "Fun_callContext")) {
+        const outer = up.id?.()?.getText?.();
+        if (outer === "security" || outer === "request.security") return `ctx.chartPeriod(${js})`;
+      }
+    }
+    return js;
+  }
+
+  /** The `security()` / `request.security()` calls whose value nothing reads; see `collectUnusedSecurityCalls`. */
+  protected unusedSecurityCalls: ReadonlySet<unknown> = new Set();
+
+  /** Script-scope request sites with a symbol and timeframe known before the first bar; see `noteStaticRequestSite`. */
+  protected staticRequestSites: string[] = [];
+
+  /**
+   * A request of the chart's own bars shortens the lower timeframes requested after it in the SOURCE, whether or not it
+   * ever runs: TradingView probes r2rev-2026-12/m5 (BINANCE:BTCUSDT 1h, v3 and v6), a chart-timeframe request under
+   * `if close < 0` (v6) or `n > 100000 ? ... : na` (v3) written before `security(tickerid, "1", close)` starts the "1"
+   * data on the week's Monday, as one that runs does. So the sites whose symbol and timeframe are fixed before the first
+   * bar (a string literal, `syminfo.tickerid` / `tickerid`, `timeframe.period` / `period`) are declared to the runtime up
+   * front (Context.declareRequestSites), as [line, column, symbol, timeframe], null for the chart's own. Not declared:
+   * a call nested in another request or in a function (its place is its call path), and an unused one (dropped).
+   */
+  protected noteStaticRequestSite(ctx: Fun_callContext, exprs: ParseTree[], kw: any[]): void {
+    const name = ctx.id().getText();
+    if ((name !== "security" && name !== "request.security") || this.userFunctions.has(name) || this.expansionSuffix) return;
+    for (let up: any = ctx.parent; up; up = up.parent) {
+      if (isRule(up, "Fun_def_singlelineContext") || isRule(up, "Fun_def_multilineContext")) return;
+      if (isRule(up, "Fun_callContext")) {
+        const outer = up.id?.()?.getText?.();
+        if (outer === "security" || (typeof outer === "string" && outer.startsWith("request."))) return;
+      }
+    }
+    const byName = (...names: string[]) => kw.find((k) => names.includes(k.id().getText()))?.arith_expr?.() ?? null;
+    const symArg = exprs[0] ?? byName("symbol");
+    const tfArg = exprs[1] ?? byName("timeframe", "resolution");
+    const stat = (e: any, chart: string[]): string | undefined => {
+      if (!e) return undefined;
+      const t: string = e.getText();
+      if (chart.includes(t)) return "null";
+      if (/^"[^"\\]*"$|^'[^'\\]*'$/.test(t)) return JSON.stringify(t.slice(1, -1));
+      return undefined;
+    };
+    const sym = stat(symArg, ["syminfo.tickerid", "tickerid"]);
+    const tf = stat(tfArg, ["timeframe.period", "period"]);
+    if (sym === undefined || tf === undefined) return;
+    this.staticRequestSites.push(`[${ctx.start?.line ?? 0}, ${ctx.start?.column ?? 0}, ${sym}, ${tf}]`);
+  }
+
+  /**
+   * TradingView drops a security request whose result is never used, so the call is not checked (its timeframe is
+   * not validated: `x = security(tickerid, '4h', close)` with `x` unread loads, where the same call plotted is RE10061;
+   * v3 and v5 probes). Unused here is only what is certain: a bare statement at the top level, or the whole
+   * initialiser of a variable whose name appears nowhere else in the script (any other mention, in any scope, counts as a read).
+   */
+  protected collectUnusedSecurityCalls(root: any): Set<unknown> {
+    const reads = new Map<string, number>();
+    const calls: { call: unknown; boundTo?: string; bare: boolean }[] = [];
+    const walk = (n: any): void => {
+      if (!n) return;
+      if (isRule(n, "IdContext")) {
+        const t = n.getText();
+        reads.set(t, (reads.get(t) ?? 0) + 1);
+      }
+      if (isRule(n, "Fun_callContext")) {
+        const name = n.id().getText();
+        if ((name === "security" || name === "request.security") && !this.userFunctions.has(name)) {
+          let up: any = n.parent;
+          while (up && up.getChildCount?.() === 1 && !isRule(up, "Global_stmt_contentContext")) up = up.parent;
+          const bare = isRule(up, "Global_stmt_contentContext") && up.getChildCount() === 1;
+          let boundTo: string | undefined;
+          if (isRule(up, "Var_defContext") && up.arith_expr?.()?.getText?.() === n.getText()) boundTo = up.id().getText();
+          calls.push({ call: n, boundTo, bare });
+        }
+      }
+      const count = n.getChildCount?.() ?? 0;
+      for (let i = 0; i < count; i++) walk(n.getChild(i));
+    };
+    walk(root);
+    const unused = new Set<unknown>();
+    for (const c of calls) {
+      if (c.bare || (c.boundTo !== undefined && (reads.get(c.boundTo) ?? 0) <= 1)) unused.add(c.call);
+    }
+    return unused;
   }
 
   /** The deferred `expression` of a security call; see `needsContextRun`. */
   protected securityThunk(e: ParseTree): string {
-    const thunk = `() => (${this.visitSecurityExpression(e)})`;
-    return this.needsContextRun(e) ? `ctx.inContext(${thunk})` : thunk;
+    if (!this.needsContextRun(e)) return `() => (${this.visitSecurityExpression(e)})`;
+    this.contextThunkDepth++;
+    let thunk: string;
+    try { thunk = `() => (${this.visitSecurityExpression(e)})`; } finally { this.contextThunkDepth--; }
+    const slice = this.siteSliceOf(e);
+    if (slice < 0) return `ctx.inContext(${thunk})`;
+    const closed = this.siteClosed.get(e);
+    const keys = this.siteContextKeys.get(e);
+    if (closed === 3 && keys) return `ctx.inContext(${thunk}, ${slice}, 3, () => [${keys.map((k) => `opsv2_${k}`).join(", ")}])`;
+    return closed ? `ctx.inContext(${thunk}, ${slice}, ${closed})` : `ctx.inContext(${thunk}, ${slice})`;
+  }
+
+  // ───────────────────────────────────────────────────────────────────────
+  // Dependency slicing of the script run in a requested context
+  //
+  // The run (see above) executes the whole script. Only what the requested expression depends on
+  // can change its value, so each script-level statement is emitted behind a guard that a requested-context
+  // run passes only for the statements of its slice (transpiler/common/passes/SliceAnalysis.ts says what
+  // a slice holds and when a site has none). The chart's own run passes every guard.
+  // ───────────────────────────────────────────────────────────────────────
+
+  protected slicePlan: SlicePlan | null = null;
+  /** Per site with a slice, its statement ids (the table `ctx.declareSlices` receives). */
+  protected siteSlices: number[][] = [];
+  /** The sites of `siteSlices` whose list only marks statements (`SlicePlan.marksFor`): their runs are the whole script. */
+  protected siteMarkOnly: number[] = [];
+  /** Per site with a slice, which sites it can share a requested context with: those that ask for the same symbol and timeframe. */
+  protected siteSliceKeys: number[] = [];
+  protected siteSliceIndex = new Map<unknown, number>();
+  private siteKeyTexts: string[] = [];
+  /** 1: the site's expression is closed (`SlicePlan.closed`); 2: and pure (`SlicePlan.pure`); 3: and reads only pure or context-constant script variables (`siteContextKeys`). */
+  private siteClosed = new Map<ParseTree, number>();
+  /** The context-constant script variables a level-3 site reads: their values are part of the sharing key. */
+  private siteContextKeys = new Map<ParseTree, string[]>();
+  /** A statement could not be guarded: no slice is declared and every run is the whole script. */
+  protected sliceBroken = false;
+
+  /** The plan for a script with a request that runs the script in the requested context; null otherwise. */
+  protected planSlices(root: ParseTree): SlicePlan | null {
+    let any = false;
+    const walk = (n: any): void => {
+      if (!n || any) return;
+      const fnName = isRule(n, "Fun_def_singlelineContext") || isRule(n, "Fun_def_multilineContext") ? n.id().getText() : null;
+      const outer = this.currentStateLocals;
+      if (fnName !== null) this.currentStateLocals = this.stateLocals.get(fnName) ?? null;
+      try {
+        if (isRule(n, "Fun_callContext")) {
+          const e = this.requestExpression(n);
+          if (e && this.needsContextRun(e)) { any = true; return; }
+        }
+        const count = n.getChildCount?.() ?? 0;
+        for (let i = 0; i < count; i++) walk(n.getChild(i));
+      } finally { this.currentStateLocals = outer; }
+    };
+    walk(root);
+    if (!any) return null;
+    return new SlicePlan(root, {
+      userFunctions: this.userFunctions,
+      userCallee: (call) => this.userCallee(call),
+      inlinableGlobals: this.inlinableGlobals,
+      positionalArgs: (pos) => this.positionalArgs(pos),
+      differsByContext: (node) => this.differsByContext(node, new Set()),
+    });
+  }
+
+  /**
+   * The `expression` argument of a `security` / `request.security` / `request.security_lower_tf` call (not a user
+   * function of that name), or null. A lower-timeframe request's expression runs once per intrabar: without a slice
+   * every intrabar ran the whole script (PR #45 review: 2,000 1h bars of 5m intrabars took 4.1 s against 0.4 s).
+   */
+  protected requestExpression(call: any): any | null {
+    const name: string = call.id().getText();
+    if (!["security", "request.security", "security_lower_tf", "request.security_lower_tf"].includes(name) || this.userFunctions.has(name)) return null;
+    const aa = call.fun_actual_args?.();
+    const positional = aa?.pos_args?.();
+    const e = positional ? this.positionalArgs(positional)[2] : undefined;
+    if (e) return e;
+    for (const k of aa?.kw_args?.()?.kw_arg?.() ?? []) if (k.id().getText() === "expression") return k.arith_expr?.() ?? k.arith_exprs?.();
+    return null;
+  }
+
+  /** The index of the slice a site's thunk is marked with, or -1 when it runs the whole script. */
+  protected siteSliceOf(e: any): number {
+    const plan = this.slicePlan;
+    if (!plan) return -1;
+    let call: any = e.parent;
+    while (call && !isRule(call, "Fun_callContext")) call = call.parent;
+    if (!call || this.requestExpression(call) !== e) return -1;
+    const known = this.siteSliceIndex.get(e);
+    if (known !== undefined) return known;
+    const sliced = plan.sliceFor(call, e).ids;
+    // A site with no slice runs the whole script, and still names the statements its expression can depend on.
+    const markOnly = sliced === null;
+    const ids = sliced ?? plan.marksFor(call, e);
+    if (!markOnly && plan.closed(call, e)) {
+      if (plan.pure(call, e)) this.siteClosed.set(e, 2);
+      else {
+        const keys = plan.contextConstants(call, e);
+        if (keys) { this.siteClosed.set(e, 3); this.siteContextKeys.set(e, keys); } else this.siteClosed.set(e, 1);
+      }
+    }
+    let index = -1;
+    if (ids) {
+      index = this.siteSlices.length;
+      this.siteSlices.push(ids);
+      if (markOnly) this.siteMarkOnly.push(index);
+      // Requests written with the same symbol and timeframe arguments are asked for the same data on the same bars.
+      const aa = call.fun_actual_args?.();
+      const positional = aa?.pos_args?.() ? this.positionalArgs(aa.pos_args()) : [];
+      const kw = (name: string, at: number): string => {
+        const k = (aa?.kw_args?.()?.kw_arg?.() ?? []).find((a: any) => a.id().getText() === name);
+        return (k?.arith_expr?.() ?? positional[at])?.getText?.() ?? "";
+      };
+      // Constant arguments name the data set. Any other (a variable, a parameter) may name any, so the site is its own
+      // key; the runtime learns which such sites ask for the same data (`Context.joinRunGroup`).
+      const constant = (t: string): boolean => /^("[^"]*"|'[^']*'|syminfo\.tickerid|syminfo\.ticker|timeframe\.period|)$/.test(t);
+      const sym = kw("symbol", 0), tfa = kw("timeframe", 1);
+      const text = constant(sym) && constant(tfa) ? `${sym}|${tfa}` : `*${index}`;
+      let key = this.siteKeyTexts.indexOf(text);
+      if (key < 0) key = this.siteKeyTexts.push(text) - 1;
+      this.siteSliceKeys.push(key);
+    }
+    this.siteSliceIndex.set(e, index);
+    return index;
+  }
+
+  private static readonly SLICE_DECL = /^(let|var|const)\s+(\[[^\]]*\]|[A-Za-z_$][\w$]*)\s*=\s*([\s\S]+)$/;
+  private static readonly SLICE_SPLIT_DECL = /^let\s+([A-Za-z_$][\w$]*);\n([\s\S]+)$/;
+
+  private static isJsExpression(js: string): boolean {
+    try { new Function(`return (${js}\n);`); return true; } catch { return false; }
+  }
+
+  /** Whether `js` is JavaScript statements (inside a loop, where `break` and `continue` are legal). */
+  private static isJsStatements(js: string): boolean {
+    try { new Function(`for (;;) {\n${js}\n}`); return true; } catch { return false; }
+  }
+
+  /**
+   * `js`, the emitted statement `content`, behind the guard of its slice. What the statement declares stays
+   * declared whether or not it runs, and a statement whose value is the block's (`return <expression>`) stays an
+   * expression. A form this cannot guard disables slicing for the script.
+   */
+  protected guardSlice(content: any, js: string): string {
+    const plan = this.slicePlan;
+    if (!plan || this.sliceBroken || !js.trim()) return js;
+    const st = plan.stmtOf(content);
+    if (!st || st.flow) return js;
+    const on = `(ctx.contextRun === null || ctx.inSlice(${st.id}))`;
+    const wrap = (expr: string): string => `(${on} ? (\n${expr}\n) : NaN)`;
+    let guarded: string | null = null;
+    const decl = V1ToJsVisitor.SLICE_DECL.exec(js);
+    const split = V1ToJsVisitor.SLICE_SPLIT_DECL.exec(js);
+    if ((this.loopDepth > 0 && this.statementIf(content)) || isRule(content.getChild(0), "Once_exprContext")) {
+      // A statement-position `if` in a loop is a plain JavaScript statement, not an expression (visitIf_expr), and
+      // `once` declares its flag next to its `if`; neither declares anything the code after it reads.
+      guarded = `if ${on} {\n${js}\n}`;
+    } else if (decl) {
+      const [, kw, lhs, rhs] = decl;
+      guarded = `${kw} ${lhs} = ${on} ? (\n${rhs}\n) : ${lhs.startsWith("[") ? "[]" : "undefined"}`;
+    } else if (split && V1ToJsVisitor.isJsExpression(split[2])) {
+      guarded = `let ${split[1]};\n${wrap(split[2])}`;
+    } else if (V1ToJsVisitor.isJsExpression(js)) {
+      guarded = wrap(js);
+    }
+    if (guarded !== null && V1ToJsVisitor.isJsStatements(guarded)) return guarded;
+    this.sliceBroken = true;
+    return js;
   }
 
   /** Emit a study()/strategy() directive as a metadata declaration. */
   protected emitDirective(kind: string, ctx: Fun_callContext): string {
     const aa = ctx.fun_actual_args();
+    this.enforceDeclarationArguments(kind, ctx);
     let posList = "";
     let kwObj = "{}";
     if (aa) {
@@ -2523,6 +4728,57 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
       if (aa.kw_args()) kwObj = this.visit(aa.kw_args()!); // "{ opsv2_key: value, ... }"
     }
     return `ctx.declareScript("${kind}", [${posList}], ${kwObj})`;
+  }
+
+  /**
+   * `strategy()` arguments TradingView's compiler does not know at this version (probes vprobe-errorsCD-2026-12,
+   * captures b4-out 01-08, 16-19): v1-v3 lack the arguments added with v4, and v4 still lacks the three that came with v5.
+   * Every unknown argument is an error on TradingView; this reports the first, in the version's own words.
+   * Also `scale=` must be a `scale.*` constant (captures 79f61ef06f, c9_* probes).
+   */
+  protected enforceDeclarationArguments(kind: string, ctx: Fun_callContext): void {
+    const aa = ctx.fun_actual_args();
+    const kws = aa?.kw_args()?.kw_arg() ?? [];
+    const v = this.version;
+    const valueOf = (a: Kw_argContext) => (a.arith_expr() ?? a.arith_exprs())?.getText() ?? "";
+    const typeOf = (text: string, kw: boolean): string => {
+      if (/^(true|false)$/.test(text)) return "literal bool";
+      if (/^[+-]?\d+$/.test(text)) return "literal integer";
+      if (/^[+-]?(\d+\.\d*|\.\d+)$/.test(text)) return "literal float";
+      if (/^["']/.test(text)) return "literal string";
+      return kw ? "const string" : "const string";
+    };
+    if (v <= 4 && kind === "strategy") {
+      const gone = v <= 3 ? V1_V3_NO_STRATEGY_ARGS : V4_NO_STRATEGY_ARGS;
+      for (const a of kws) {
+        const name = a.id().getText();
+        const text = valueOf(a);
+        if (v <= 3 && name === "format" && /^format\./.test(text)) {
+          throw this.err(ctx, `${v === 1 ? "Error: " : ""}Undeclared identifier \`${text}\`;`);
+        }
+        if (!gone.has(name)) continue;
+        const type = typeOf(text, true);
+        throw this.err(ctx, v === 1 ? `Error: Unknown argument \`${name}\`;`
+          : v === 2 ? `Unknown argument \`${name}\`;`
+          : v === 3 ? `Unknown argument \`${name}\` of type ${type};`
+          : `Unknown argument '${name}' of type '${type}'`);
+      }
+    }
+    const scale = kws.find(a => a.id().getText() === "scale");
+    if (scale && !/^scale\.(right|left|none)$/.test(valueOf(scale))) {
+      const text = valueOf(scale);
+      const pos = aa?.pos_args() ? this.positionalArgs(aa.pos_args()!) : [];
+      let msg: string;
+      if (v === 3) {
+        const given = [...pos.map((p: any) => typeOf(p.getText(), false)), ...kws.map(a => `${a.id().getText()}=${typeOf(valueOf(a), true)}`)];
+        msg = `Cannot call \`${kind}\` with arguments (${given.join(", ")}); available overloads: ${kind}(const string, const string, const bool, const integer, ` +
+          `const integer, const integer, const bool, const bool, const integer, const integer, const string, const float, const float, const string, ` +
+          `const bool, const bool, const string, const integer, const string, const float, const string, const string, const string) => void`;
+      } else if (v === 4) msg = `Cannot call '${kind}' with 'scale'=${typeOf(text, true)}. The argument should be of type: const integer`;
+      else if (v === 6) msg = `Invalid argument "scale" in "${kind}" call. Possible values: [scale.right, scale.left, scale.none](CE10068)`;
+      else msg = `Invalid argument 'scale' in '${kind}' call. Possible values: [scale.right, scale.left, scale.none]`;
+      throw this.err(ctx, msg);
+    }
   }
 
   visitFun_actual_args(ctx: Fun_actual_argsContext): string {
@@ -2555,8 +4811,19 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
   }
 
   visitKw_args(ctx: Kw_argsContext): string {
-    const args = ctx.kw_arg().map((a) => this.visit(a)).join(", ");
+    const args = this.firstKwArgs(ctx.kw_arg()).map((a) => this.visit(a)).join(", ");
     return `{ ${args} }`;
+  }
+
+  /**
+   * The keyword arguments with a repeated name left out after its first: TradingView v1 to v5 use the first,
+   * `plot(close, title = "A1", color = color.red, title = "B1", color = color.blue)` is titled A1 and red
+   * (probe _probes/r4e7-2026-12/dk, v1-v5; v5 warns "More than one 'title' arguments are supplied. Only the
+   * first one will be used."). As an object literal the last one won. v6 rejects the call (see the v6 rules).
+   */
+  protected firstKwArgs<T extends { id(): { getText(): string } }>(args: T[]): T[] {
+    const seen = new Set<string>();
+    return args.filter((a) => { const k = a.id().getText(); if (seen.has(k)) return false; seen.add(k); return true; });
   }
 
   visitKw_arg(ctx: Kw_argContext): string {
@@ -2587,8 +4854,25 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     if (!t) return "";
     const text = t.getText();
     if (ctx.COLOR_LITERAL()) return JSON.stringify(text);
-    if (ctx.STR_LITERAL()) return unwrapString(text);
+    if (ctx.STR_LITERAL()) {
+      if (/[\r\n]/.test(text)) this.checkWrappedString(ctx, text);
+      return unwrapString(text, this.version);
+    }
     return text;
+  }
+
+  /**
+   * TradingView refuses a wrapped string at v1 ("Script could not be translated from: null"), and at v2-v4
+   * one whose continuation line is indented by a multiple of four spaces (v6 accepts it; v5 was not probed,
+   * so it stays accepted). Probes v1_wrap, wrapplain2_v2/v3, wrap4_v4 (vprobe-errorsAB-2026-12).
+   */
+  protected checkWrappedString(ctx: Other_literalContext, text: string): void {
+    if (this.version === 1) throw this.err(ctx, "Script could not be translated from: null");
+    if (this.version >= 2 && this.version <= 4) {
+      const indent = /(?:\r\n|\r|\n)([ \t]*)[^\r\n]*$/.exec(text)?.[1] ?? "";
+      const width = indent.replace(/\t/g, "    ").length;
+      if (width > 0 && width % 4 === 0) throw this.err(ctx, "mismatched character '\\n' expecting '\"'");
+    }
   }
 
   // A real method, NOT an arrow-function property: a property is installed on
@@ -2728,6 +5012,8 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     if (Object.keys(this.registry).some(key => key.startsWith(prefix))) return;
 
     if (text in REGISTRY) {
+      // Probe c10_v4: v4 has no `strategy.account_currency` ("Undeclared identifier 'strategy.account_currency';").
+      if (text === "strategy.account_currency") throw this.err(ctx, `Undeclared identifier '${text}';`);
       throw this.err(
         ctx,
         `'${text}' is not available in Pine Script v${this.version}. ` +
@@ -2748,6 +5034,27 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
    */
   protected variableSpelling(name: string): string | undefined {
     return name === "tickerid" ? "syminfo.tickerid" : undefined;
+  }
+
+  /**
+   * A bare read of a parameter named like a built-in (v4 to v6): the built-in when that call's argument for the parameter was
+   * const, else the parameter (TradingView, vprobe-final1-2026-12 pr, pk, pt). Not under `[]`, which always reads the
+   * parameter; not a typed parameter (v5, v6); not in a method. v1 to v3: the parameter always wins. Null when this is not such a read.
+   */
+  protected readThroughParam(text: string, ctx: IdContext, transpiledName: string): string | null {
+    if (this.isKeywordArgumentName(ctx) || this.shadowNames.has(text)) return null;
+    const frame = this.paramFrames[this.paramFrames.length - 1];
+    const param = frame?.params.get(text);
+    if (!param || frame.isMethod || !this.readsThrough(param.as, param.typed)) return null;
+    const atom: any = (ctx as any).parent;
+    if (!isRule(atom, "AtomContext")) return null;
+    const outer: any = atom.parent;
+    if (isRule(outer, "Sqbr_exprContext") && outer.arith_expr?.()) return null;
+    const entry = this.registry[param.as];
+    const builtin = entry && entry.is_getter
+      ? `ctx.call("${param.as}${this.getLocId(ctx)}", ctx.builtin(${JSON.stringify(param.as)}))`
+      : `ctx.globalRead(${JSON.stringify(param.as)})`;
+    return `(ctx.paramConst(${param.idx}) ? ${builtin} : ${transpiledName})`;
   }
 
   visitId(ctx: IdContext): string {
@@ -2774,6 +5081,21 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     // deliberately a union — the same v2 script started reading `undefined` and
     // running to completion with a silently wrong timezone.
     const dot = text.indexOf(".");
+    // `session.regular` / `session.extended` before the v4 `session` namespace, where flat
+    // `session` is still the input-type constant: TradingView ran //@version=3
+    // `tickerid(syminfo.prefix, ticker, session.regular)` (592eb50e3b, 34d4e53e34).
+    //
+    // The value is an unnamed string on TradingView: at v1-v3 `session.regular == "regular"`, `== "session.regular"`,
+    // `== "session"` and `== session.extended` are all false (probes sessvalb_v1..v3, Apos_v3b), so it is not
+    // spelled like any of those.
+    if (this.version <= 3 && (text === "session.regular" || text === "session.extended")) {
+      return JSON.stringify(`${text.slice(dot + 1)}_session`);
+    }
+    // `adjustment.*` compiles at v3 (v1 and v2 refuse it): tickerid(..., adjustment.splits) is the ETH close
+    // (probes adjust_v3, adjv_v3). Its value is not "splits" either, as at v4; the runtime's constants are used.
+    if (this.version === 3 && (text === "adjustment.none" || text === "adjustment.splits" || text === "adjustment.dividends")) {
+      return JSON.stringify(`adjustment_${text.slice(dot + 1)}`);
+    }
     if (dot > 0) {
       const root = text.slice(0, dot);
       if (!this.namespaceRoots.has(root)) {
@@ -2833,7 +5155,8 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
         }
         transpiledName = text.split('.').map(p => `${this.PREFIX}${p}`).join('.');
     } else {
-        transpiledName = this.shadowNames.get(text) ?? `${this.PREFIX}${text}`;
+        // Never a keyword argument's NAME: it spells the callee's parameter, not this block-local.
+        transpiledName = (this.isKeywordArgumentName(ctx) ? undefined : this.shadowNames.get(text)) ?? `${this.PREFIX}${text}`;
     }
 
     // 2. THE GETTER CHECK
@@ -2887,9 +5210,17 @@ export class V1ToJsVisitor extends AbstractParseTreeVisitor<string> {
     // spells a PARAMETER that happens to share a built-in's name, and it is
     // emitted as an object key — `{ ctx.call("year@L3:C10", opsv2_year): 2021 }`
     // is not JavaScript. The same exemption `checkUndeclaredRead` takes.
+    //
+    // "Binds" means binds HERE: a function parameter named `hour` (`nyHour(hour) => (hour - 5) % 24`)
+    // is the parameter inside that function and the built-in everywhere else. Treating it as bound
+    // script-wide emitted the never-assigned `opsv2_hour` at `nyHour(hour)` in another function, so
+    // the hour was na and fab3d16a never traded (TradingView: 717 trades).
     const entry = this.registry[text];
+    // From v4, a parameter named like a built-in does not hide it when the call's argument is const (see `readThroughParam`).
+    const through = this.readThroughParam(text, ctx, transpiledName);
+    if (through) return through;
     if (entry && entry.is_getter && !this.isKeywordArgumentName(ctx)
-        && !this.scopes.declared.has(text) && !this.scopes.bound.has(text)) {
+        && !((this.scopes.declared.has(text) || this.scopes.bound.has(text)) && this.visibleAt(text, ctx as any))) {
         const callId = `"${text}${this.getLocId(ctx)}"`;
         return `ctx.call(${callId}, ${transpiledName})`;
     }

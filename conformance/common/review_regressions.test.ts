@@ -187,7 +187,7 @@ describe("v3 guards do not false-positive", () => {
     const r = attempt(3,
       `//@version=3\nstudy("x")\nsrc = close\nsrc := src * 2\nplot(security(tickerid, "D", src))\n`);
     expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.message).toMatch(/mutable variable 'src'/);
+    if (!r.ok) expect(r.message).toMatch(/Cannot use mutable variable as an argument for security function!/);
   });
 
   it("still rejects genuine bool arithmetic", () => {

@@ -128,17 +128,18 @@ describe("fields", () => {
     expect(value(src, "r")).toBe(11);
   });
 
-  it("a read through na is na, not a crash", () => {
-    // A UDT variable starts as `na`, and reading a field off it before it is
-    // constructed is a legitimate state — Pine's type checker catches a
-    // MISSPELT field at compile time, which this engine does not model.
-    const src = HEAD + POINT + "Point p = na\nv = p.x\n";
-    expect(Number.isNaN(value(src, "v"))).toBe(true);
+  it("a read through na is a runtime error, as on TradingView (RE10041)", () => {
+    // TradingView, vprobe-open-2026-12 b9_glob_v5/v6: `var P p = na` then `plot(p.v)` stops on bar 0 with
+    // "Cannot access the 'P.v' field of an undefined object. The object is 'na'." (it used to be na here).
+    // The value must be used: an unused `v = p.x` is not evaluated on TradingView (n3_deadread_v5/v6, see
+    // tests/common/open2_tv.test.ts).
+    const src = HEAD + POINT + "Point p = na\nv = p.x\nplot(v)\n";
+    expect(() => value(src, "v")).toThrow(/Cannot access the 'Point\.x' field of an undefined object\. The object is 'na'\./);
   });
 
-  it("a WRITE through na is an error — it cannot mean anything", () => {
-    const src = HEAD + POINT + "Point p = na\np.x := 1.0\n";
-    expect(() => value(src, "p")).toThrow(/cannot set field 'x': the object is na/);
+  it("a WRITE through na is the same error", () => {
+    const src = HEAD + POINT + "Point p = na\np.x := 1.0\nv = na(p)\n";
+    expect(() => value(src, "v")).toThrow(/Cannot access the 'Point\.x' field of an undefined object\. The object is 'na'\./);
   });
 
   it("an instance is a REFERENCE — two names see one object", () => {
@@ -393,7 +394,7 @@ describe("a field holds the value it was given, not the series it came from", ()
   });
 
   it("a series passed to a field is stored as its value on that bar", () => {
-    const src = HEAD + "type P\n    int b\nvar P first = na\nif bar_index == 0\n    first := P.new(bar_index)\nx = first.b\n";
+    const src = HEAD + "type P\n    int b\nvar P first = na\nif bar_index == 0\n    first := P.new(bar_index)\nx = first.b\nplot(x)\n";
     expect(series(src, "x", 4)).toEqual([0, 0, 0, 0]);
   });
 });

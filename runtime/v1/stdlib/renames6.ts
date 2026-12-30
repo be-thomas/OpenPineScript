@@ -72,6 +72,10 @@ export const V6_ONLY_NAMES: readonly string[] = [
     "plot.linestyle_solid", "plot.linestyle_dashed", "plot.linestyle_dotted",
     // November 2025.
     "syminfo.isin",
+    // Undocumented; read by TradingView/LibraryCOT/6.
+    "syminfo.cftc_code",
+    // Probed on TradingView (c5_v5_rci): v5 says "Could not find function or function reference 'ta.rci'".
+    "ta.rci",
     // January 2026. `request` is a v5 namespace, so the member is listed.
     "request.footprint",
     // Probed on TradingView: v6 compiles it, v5 says "Undeclared identifier".
@@ -106,6 +110,8 @@ export const V6_POSITIONAL: Readonly<Record<string, readonly string[]>> = {
     "plotchar": ["series", "title", "char", "location", "color", "offset", "text",
                  "textcolor", "editable", "size", "show_last", "display", "format",
                  "precision", "force_overlay"],
+    "plotarrow": ["series", "title", "colorup", "colordown", "offset", "minheight", "maxheight", "editable",
+                  "show_last", "display", "format", "precision", "force_overlay"],
     "bgcolor": ["color", "offset", "editable", "show_last", "title", "display", "force_overlay"],
     "fill": ["plot1", "plot2", "color", "title", "editable", "show_last", "fillgaps", "display"],
     "strategy.entry": ["id", "direction", "qty", "limit", "stop", "oca_name", "oca_type",

@@ -198,6 +198,13 @@ export function run(jsCode: string, ctx: Context, sandbox: any): any {
     return defineMain(jsCode, sandbox)();
 }
 
+/** FNV-1a of a script's JavaScript, with its length: names the script without keeping its text. */
+function hashText(text: string): string {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
+    return `${text.length}:${h >>> 0}`;
+}
+
 export function compile(jsCode: string, ctx: Context, sandbox: any) {
     // 1. ONE-TIME INITIALIZATION
     initializeSandbox(sandbox, ctx);
@@ -206,6 +213,27 @@ export function compile(jsCode: string, ctx: Context, sandbox: any) {
     const main = defineMain(jsCode, sandbox);
     // A requested context runs the same body (Context.runInContext).
     ctx.__main = main;
+    ctx.__scriptHash = hashText(jsCode);
+    // A sliced run executes a copy of the body with each statement's guard decided (`Context.runInContext`): the
+    // statements outside the slice stay declared but are neither evaluated nor walked on every bar.
+    const GUARD = /\(ctx\.contextRun === null \|\| ctx\.inSlice\((\d+)\)\)/g;
+    const byMask = new Map<string, () => any>();
+    ctx.__mainFor = (mask: Uint8Array) => {
+        const key = mask.join("");
+        let m = byMask.get(key);
+        // Least recently used first: a hit moves the body to the end.
+        if (m) byMask.delete(key);
+        else {
+            if (byMask.size >= 16) byMask.delete(byMask.keys().next().value!);
+            // A script whose requests need marks (Context.extraStatement) marks each statement the body runs.
+            const marks = ctx.slicesMark();
+            m = defineMain(jsCode.replace(GUARD, (_, id) => mask[+id] === 0 ? "(false)"
+                : !marks ? "(true)" : `(ctx.markStatement(${id}))`), sandbox);
+        }
+        byMask.set(key, m);
+        return m;
+    };
+    ctx.clearSlices();
 
     // 3. RETURN THE EXECUTOR
     // sandbox.opsv2_close points at the Series object that ctx.setBar() mutates,

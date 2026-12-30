@@ -105,8 +105,12 @@ export interface PendingExit {
     units?: ExitUnit[];
     /** Entry ids that had an order pending when the exit was called, and the bar of that first call. */
     arms?: Record<string, number>;
+    /** The bar the script last called it on (`placedBar` is the first call's). */
+    calledBar?: number;
     /** When the script last called it, in the broker's order sequence (see `Broker.nextSeq`). */
     seq?: number;
+    /** When the order was created (its first call, kept across re-calls), in the same sequence: see `Broker.createdSeq`. */
+    createdSeq?: number;
 }
 
 /** One trade's share of a `strategy.exit`; see `PendingExit.units`. */
@@ -123,8 +127,25 @@ export interface ExitUnit {
     placedBar: number;
     trail_peak: number;
     filled: boolean;
+    /** What the unit sold when it filled (see `Broker.reservedQty`). */
+    soldQty?: number;
     /** When the unit was created (the exit's call, or its trade's fill), in the broker's order sequence. */
     seq?: number;
+    /**
+     * Set when a same-bar `strategy.order` reduced the position under a breached exit (see
+     * `Broker.reshapeExitsAfterOrder`): what the unit sells, fixed, whatever its own trade still holds
+     * by then; it sells the position's side `frozenLong`, the oldest trades first, and what is
+     * more than the position opens a trade the other way. Good for the bar `frozenBar` only.
+     */
+    frozenQty?: number;
+    frozenLong?: boolean;
+    frozenBar?: number;
+    /**
+     * Set when a same-bar `strategy.order` / `strategy.close` cut the trades under an exit that was not breached
+     * (see `Broker.reshapeExitsAfterOrder`): what the unit sells when it is hit, whatever the bar, until it fills or
+     * the script calls the exit again. It sells the oldest trades first and never reverses.
+     */
+    resizedQty?: number;
 }
 export interface PendingEntry {
     id: string;
@@ -136,6 +157,8 @@ export interface PendingEntry {
     placedBar: number;
     oca_name: string;
     oca_type: string;
+    /** The order's `comment`, which the filled trade reports as its entry comment. */
+    comment?: string;
     /** Placed by `strategy.order`, which `pyramiding` does not bind. */
     exempt?: boolean;
     /**
@@ -144,12 +167,25 @@ export interface PendingEntry {
      * opened the other way since only nets that position (see `Broker.entryFixedAtPlacement`).
      */
     nets?: boolean;
+    /**
+     * True when `pyramiding` admitted the order when the script placed it (see `Broker.judgesPyramidingAtPlacement`):
+     * it may fill later whatever the position is then. Absent where `pyramiding` is judged at the fill.
+     */
+    pyrOk?: boolean;
     /** `strategy.equity` when the script last placed it (see `Broker.defaultQty`). */
     placedEquity?: number;
+    /** The close of the bar the script last placed it on (a marketable limit is sized there, Broker.limitSizingPrice). */
+    placedClose?: number;
     /** The position size when the script last placed it: `nets` holds only while it is unchanged at the fill bar's start. */
     placedSize?: number;
+    /** The position's average price when the script last placed it (with `placedSize`: the margin an admitted order is judged against). */
+    placedAvg?: number;
     /** When the script last placed it, in the broker's order sequence (see `Broker.nextSeq`). */
     seq?: number;
+    /** When the order was created (its first placement, kept across re-placements): see `Broker.createdSeq`. */
+    createdSeq?: number;
+    /** A stop-limit whose stop has been reached on an earlier bar: from then on it is a limit order (Broker.stopLimitFill). */
+    triggered?: boolean;
 }
 export interface RiskState {
     // Configured limits
@@ -167,10 +203,20 @@ export interface RiskState {
     peak_equity: number;
     last_day: number;
     daily_filled_orders: number;
+    /** The day (Broker.dayKey) whose `max_intraday_filled_orders` was reached: no entry placed that day is kept. */
+    filled_limit_day?: number;
     cons_loss_days: number;
     prev_day_equity: number;
     last_settled_day: number;
     is_halted: boolean;
+    /** Halted for the rest of the run (max_drawdown, max_cons_loss_days), not only for the day. */
+    halted_for_good?: boolean;
+    /** The halt keeps the position it leaves open (max_cons_loss_days: see Broker.consLossHaltAtOpen). */
+    halt_keeps_position?: boolean;
+    /** The bar whose open max_cons_loss_days halted at: the market orders queued for that open still fill. */
+    halt_open_bar?: number;
+    /** The equity at the last bar's close (Context.finalizeBar): the max_cons_loss_days settle's (Broker.syncRiskState). */
+    close_equity?: number;
 }
 export const risk = {
     max_intraday_loss: (ctx: Context, value: any, type: string = "cash") => {
@@ -237,6 +283,7 @@ export function order(
     comment: string = "",
     when: any = undefined,
     alert_message: string = ""): void {
+    brokerFor(ctx).validatePlacement("strategy.order", text(id), qty, when);
     return brokerFor(ctx).order(text(id), orderDirection("strategy.order", dir), qty, limit, stop, text(oca_name), text(oca_type), text(comment), when, text(alert_message));
 }
 
@@ -263,6 +310,7 @@ export function entry(
     // on TradingView — became a fill price.
     ): any {
     // The broker reports whether it filled; the Pine function returns nothing.
+    brokerFor(ctx).validatePlacement("strategy.entry", text(id), qty, when);
     brokerFor(ctx).entry(text(id), orderDirection("strategy.entry", direction), qty, limit, stop, text(oca_name), text(oca_type), text(comment), when, text(alert_message));
 }
 
@@ -274,6 +322,15 @@ export function close(
     // order, as for `strategy.exit`'s `comment_*`. See V6_POSITIONAL.
     immediately: any = false, disable_alert: any = false): any {
     void disable_alert;
+    // A STRING in `when`'s slot is the comment: v5 `strategy.close('Short', 'Short TP', qty_percent = 100)`
+    // closes on TradingView with exit signal "Short TP" (63de2571: 4 trades); bound to `when` it read
+    // false and never closed. A bool there is still `when` (v5's documented order). Direction strings
+    // ("long"/"short", the v3 bools strategy.long/short) stay `when`.
+    const w = when !== null && when !== undefined && typeof when === "object" && typeof when.valueOf === "function" ? when.valueOf() : when;
+    if (typeof w === "string" && w !== "long" && w !== "short") {
+        if (text(comment) === "") comment = w;
+        when = undefined;
+    }
     return brokerFor(ctx).close(text(id), when, text(comment), qty, qty_percent, text(alert_message), immediately);
 }
 
@@ -292,8 +349,11 @@ export function cancel(ctx: Context, id: string, when: any = undefined): void {
 }
 
 
-export function cancel_all(ctx: Context): void {
-    return brokerFor(ctx).cancel_all();
+// `when` (v2-v4): `strategy.cancel_all(candle_count > 3)` cancels only on the bars it is true. Without the
+// parameter the argument was ignored and every call cancelled, so a stop entry never survived to fill
+// (1541308e: TradingView 23 trades, engine 0).
+export function cancel_all(ctx: Context, when: any = undefined): void {
+    return brokerFor(ctx).cancel_all(when);
 }
 
 
@@ -343,11 +403,37 @@ export interface MarketOrder {
     exempt?: boolean;
     /** For an entry: the close of the bar that placed it, which sizes it (see `Broker.sizesAtOrderPrice`). */
     placedClose?: number;
+    placedTime?: number;
     /** For an entry: `strategy.equity` when the script placed it (see `Broker.defaultQty`). */
     placedEquity?: number;
     /** For a close placed with `immediately`: it fills at the close of this bar, once the script has run. */
     atClose?: boolean;
+    /** For a close of one entry id: what that id held when the script placed it, which bounds what it closes. */
+    placedHeld?: number;
+    /** A close: whether the position was long when it was placed. */
+    placedLong?: boolean;
+    /** A close a margin call met while it waited: it fills at the size it was placed for (see `Broker.fillClose`). */
+    afterMarginCall?: boolean;
+    /** For `close_all`: `strategy.position_size` when the script placed it, which bounds what it closes. */
+    placedSize?: number;
+    /** For `close_all`: a `strategy.order` was queued before it on the bar, which it must find the position unchanged by. */
+    afterOrder?: boolean;
+    /** For a `strategy.order`: when the script placed it, in the broker's order sequence (see `Broker.nextSeq`). */
+    seq?: number;
+    /** For a market entry modified by a second call on its bar: it nets an opposite position (see `Broker.modifiedMarketEntry`). */
+    nets?: boolean;
 }
+
+/**
+ * `strategy.max_contracts_held_all` / `_long` / `_short` -- the largest position held, in
+ * contracts. TradingView ran //@version=4 scripts reading them (6edfb5a283, 78e26e0039).
+ * @getter
+ */
+export function max_contracts_held_all(ctx: Context): number { return ctx.maxContractsHeld; }
+/** @getter */
+export function max_contracts_held_long(ctx: Context): number { return ctx.maxContractsHeldLong; }
+/** @getter */
+export function max_contracts_held_short(ctx: Context): number { return ctx.maxContractsHeldShort; }
 
 /** @getter */
 export function position_size(ctx: Context): number {
@@ -507,9 +593,13 @@ export function netprofit(ctx: Context): number {
  * @getter
  */
 export function openprofit(ctx: Context): number {
-    return ctx.position.size === 0
-        ? 0
-        : (ctx.close - ctx.position.avgPrice) * ctx.position.size;
+    // In the strategy's currency, like equity: a5ed5399 (currency = "BTC" on BTCUSDT) tests
+    // `strategy.openprofit < -0.05` and TradingView holds its shorts for days.
+    // A calc_on_order_fills re-run marks it at its tick's price (0 on the re-run right after an entry fills at the
+    // open), not at the bar's close, though `close` there is the bar's close: TradingView v2 to v6,
+    // _probes/r2t-2026-12/coofop (`strategy.close_all(when = strategy.openprofit != 0)` on the fill bar closes on
+    // the next bar, while `close != open` closes on the re-run).
+    return ctx.openProfitAt(ctx.intrabar ? ctx.intrabar.price : ctx.close);
 }
 
 /**
@@ -532,7 +622,7 @@ export function grossprofit(ctx: Context): number {
  * @getter
  */
 export function grossloss(ctx: Context): number {
-    const open = ctx.position.size === 0 ? 0 : (ctx.position.entryCommission ?? 0);
+    const open = ctx.openEntryCommission();
     return ctx.trades.reduce((total, t) => total - Math.min(t.pnl, 0), 0) + open;
 }
 
@@ -637,15 +727,17 @@ export function grossloss_percent(ctx: Context): number {
 /**
  * `strategy.account_currency` — the currency the strategy's results are in.
  *
- * Set by `strategy(..., currency = ...)`, and `currency.NONE` — the empty
- * string — when the script did not ask, which means the symbol's own currency.
- * A script pairs it with `request.currency_rate(syminfo.currency,
- * strategy.account_currency)` to convert position values.
+ * Set by `strategy(..., currency = ...)`. Without one, or with `currency.NONE`,
+ * the results are in the symbol's own currency and this is `syminfo.currency`:
+ * "USDT" on BINANCE:BTCUSDT (v5 and v6, _probes/r2d-2026-12 strat-cur2/cur3;
+ * "EUR" with currency = currency.EUR, strat-cur4). A script pairs it with
+ * `request.currency_rate(syminfo.currency, strategy.account_currency)` to convert
+ * position values.
  *
  * @getter
  */
 export function account_currency(ctx: Context): string {
-    return String(ctx.scriptMeta?.currency ?? "");
+    return String(ctx.scriptMeta?.currency ?? ctx.currency);
 }
 
 // ─── `default_qty_type` constants ──────────────────────────────────────────

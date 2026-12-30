@@ -11,7 +11,7 @@ import { Session } from "../../runtime/v1/session";
 function compile(version: number, body: string) {
   const s = new Session();
   s.setChart({ symbol: "X", timeframe: "60", mintick: 0.01, timezone: "UTC" } as any);
-  return { c: s.compile(`//@version=${version}\nstrategy("t")\n${body}`) };
+  return { s, c: s.compile(`//@version=${version}\nstrategy("t")\n${body}`) };
 }
 
 describe.each([2, 3, 4, 5, 6])("v%i strategy.direction.all as an order direction", (version) => {
@@ -27,8 +27,11 @@ describe.each([2, 3, 4, 5, 6])("v%i strategy.direction.all as an order direction
   });
 
   it("through a variable, it is a runtime error instead of a short", () => {
-    const { c } = compile(version, `d = strategy.direction.all\nstrategy.entry("x", d)\n`);
-    expect(c.errors.map((e: any) => `${e.phase}: ${e.message}`)).toEqual(
+    const { s, c } = compile(version, `d = strategy.direction.all\nstrategy.entry("x", d)\n`);
+    // the dry bar's run-time error no longer fails compile(): runHistory raises it
+    expect(c.errors).toEqual([]);
+    const r: any = s.runHistory([0, 1].map((i) => ({ time: 1_700_000_000 + i * 3600, open: 1, high: 2, low: 0, close: 1, volume: 1 })));
+    expect(r.errors.map((e: any) => `${e.phase}: ${e.message}`)).toEqual(
       ["runtime: Invalid argument 'direction' in 'strategy.entry' call. Possible values: [strategy.long, strategy.short]"]);
   });
 });

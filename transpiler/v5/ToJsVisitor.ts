@@ -50,13 +50,16 @@
  */
 import type { PineVersion } from "../common/version";
 import { V4ToJsVisitor } from "../v4/ToJsVisitor";
-import { isRule } from "../v1/ToJsVisitor";
+import { isRule, RUNTIME_GLOBALS } from "../v1/ToJsVisitor";
+import { exprIsSeries, seriesMutated } from "../v6/rules";
 import { branchTupleWidths } from "../common/passes/ScopeAnalysis";
 import type { StdlibEntry } from "../../runtime/v1/stdlib/metadata";
 import { V5_VIEW } from "../../runtime/v1/stdlib";
 import { V5_RENAMES, V5_REMOVED } from "../../runtime/v1/stdlib/renames5";
+import { enforceDeclarationRules } from "./declarationRules";
 import type { ParseTree, ParserRuleContext } from "antlr4ng";
 import { parse as parseV5 } from "../../parser/v5";
+import { detectVersion } from "../common/version";
 import {
   declarationName, dynamicRequestsSetting, hasIndicatorOutput,
   insideConditionalOrLoop, isColorExpression, unwrap,
@@ -156,6 +159,8 @@ export interface FnOverload {
   max: number;
   /** Each parameter's DECLARED type, or null where none is written. */
   types: Array<string | null>;
+  /** Each parameter's written qualifier (`simple float x`), or null where none is. */
+  quals: Array<"const" | "simple" | "series" | null>;
 }
 
 /** Anything carrying a source position (see the v1 base for why it is structural). */
@@ -369,6 +374,23 @@ function isKeywordArgumentName(ctx: IdContext): boolean {
   return isRule(parent, "Kw_argContext") && parent.id?.() === ctx;
 }
 
+/**
+ * How a v6 library is read and compiled when a v5 script imports it. v6's visitor extends this one, so it
+ * registers itself (transpiler/v6/ToJsVisitor.ts) rather than being imported here.
+ */
+let v6Libraries: { parse: (source: string) => ReturnType<typeof parseV5>; create: (options: V5Options) => V5ToJsVisitor } | null = null;
+export function registerV6Libraries(handlers: NonNullable<typeof v6Libraries>): void {
+  v6Libraries = handlers;
+}
+
+/** Built-in series a user method can be called on (`close.m()`); `bar_index.m()` is refused by TradingView. */
+const BUILTIN_SERIES = new Set(["open", "high", "low", "close", "volume", "hl2", "hlc3", "ohlc4", "hlcc4"]);
+
+/** The key an imported library's function is exported under when a type of the library has its name. */
+function libraryFunctionKey(name: string): string {
+  return `$fn:${name}`;
+}
+
 export class V5ToJsVisitor extends V4ToJsVisitor {
   protected override readonly version: PineVersion = 5;
 
@@ -472,6 +494,62 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
    */
   protected libraryMethods: Map<string, string> = new Map();
 
+  /** Every alias whose library exports a method of the name: two libraries may both declare `init`. */
+  protected libraryMethodOwners: Map<string, Set<string>> = new Map();
+
+  /**
+   * The library a method call goes to: the one the receiver's type is qualified with (`chr.DateTimeWindow`
+   * takes chrono_utils' `init`, not analytics_tables', imported later), else the last library that exports it.
+   */
+  protected libraryOwner(name: string, receiverType: string | null): string | undefined {
+    // normaliseType drops the qualifier this needs.
+    const q = receiverType ? /^([A-Za-z_]\w*)\.[A-Za-z_]\w*$/.exec(receiverType.replace(/^\s*(series|simple|const)\s+/, "").trim()) : null;
+    const owners = this.libraryMethodOwners.get(name);
+    // The libraries whose method of the name takes the receiver's type: NeuraLib_Models' `globalAvgPool1d(nl.Sequential)`
+    // is the call `model.globalAvgPool1d(…)` on an `nl.Sequential`, not NeuraLib's `globalAvgPool1d(MatrixTensor)`,
+    // though the type's qualifier names NeuraLib.
+    if (receiverType !== null && owners && owners.size > 1) {
+      const want = normaliseType(receiverType);
+      const taking = [...owners].filter(a => (this.libraryMethodSigsByOwner.get(a)?.get(name) ?? [])
+        .some(o => receiverTakes(normaliseType(o.receiver), want)));
+      if (taking.length > 0) {
+        if (q && taking.includes(q[1])) return q[1];
+        return taking[taking.length - 1];
+      }
+    }
+    if (q && owners?.has(q[1])) return q[1];
+    return this.libraryMethods.get(name);
+  }
+
+  /** Each imported library's exported methods' receivers and signatures, by alias, then name. */
+  protected libraryMethodSigsByOwner: Map<string, Map<string, Array<{ receiver: string; sig: FnOverload }>>> = new Map();
+
+  /**
+   * The call of an imported library's method. A receiver of no known type goes through
+   * `Context.libraryOrBuiltin`, which hands an array, matrix, map or drawing that no exported receiver takes to
+   * the built-in method of the name (`model.blockArray.size()` beside NeuraLib_Models' `size(PrioritizedReplayBuffer)`).
+   */
+  protected libraryMethodCall(callId: string, at: string, owner: string, name: string, receiverType: string | null, target: string, tail: string): string {
+    const fn = `${this.libraryNamespace(owner)}[${JSON.stringify(name)}]`;
+    return this.objectMethodCall(callId, at, fn, (this.libraryMethodSigs.get(name) ?? []).map(o => o.receiver), name, receiverType, target, tail);
+  }
+
+  /**
+   * A method call whose every declaration takes a user-defined object: through `Context.libraryOrBuiltin` when the
+   * receiver's type is unknown here, so an array, matrix, map or drawing reaches the built-in method of the name.
+   */
+  protected objectMethodCall(callId: string, at: string, fn: string, receivers: string[], name: string, receiverType: string | null, target: string, tail: string): string {
+    const BUILTIN = /^(int|float|bool|string|color|line|label|box|table|linefill|polyline|chart\.point|map|matrix|array)$/;
+    const objects = receivers.length > 0 && receivers.every(r => {
+      const t = r.replace(/^\s*(series|simple|const)\s+/, "").trim();
+      return /^[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$/.test(t) && !BUILTIN.test(t);
+    });
+    if (receiverType === null && objects) {
+      return `ctx.libraryOrBuiltin(${callId}, "${at}", ${fn}, ${JSON.stringify(receivers)}, ${JSON.stringify(name)}, ${target}${tail})`;
+    }
+    return `ctx.call(${callId}, ${fn}, ${target}${tail})`;
+  }
+
   /** The exported methods' receivers and signatures, by name, across the imported libraries. */
   protected libraryMethodSigs: Map<string, Array<{ receiver: string; sig: FnOverload }>> = new Map();
 
@@ -555,6 +633,9 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
    * registry key and every read of it can never disagree.
    */
   protected localName(text: string): string {
+    // A block-local declared under a fresh name (a shadow, or one of several blocks' locals of one name).
+    const shadow = this.shadowNames.get(text);
+    if (shadow !== undefined) return shadow;
     return this.nameScope && this.isReceiverName(text)
       ? `${this.PREFIX}${this.nameScope}${text}`
       : `${this.PREFIX}${text}`;
@@ -595,6 +676,7 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
   override visitPine_script(node: ParserRuleContext): string {
     const ctx = node as Pine_scriptContext;
     this.collectDeclarations(ctx);
+    enforceDeclarationRules(ctx, this.version, (at, message) => this.err(at, message));
     this.enforceEditorRules(ctx);
     const js = super.visitPine_script(ctx as any);
     // Last, so a script's own errors (an undeclared name, a type error) are
@@ -616,9 +698,91 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
    */
   protected enforceEditorRules(root: any): void {
     if (!this.editorRules) return;
-    if (this.version === 5) {
-      this.v5StaticRequests = dynamicRequestsSetting(root) !== "true";
+    const setting = dynamicRequestsSetting(root);
+    if (this.version === 5) this.v5StaticRequests = setting !== "true";
+    // v6 requests are dynamic unless the declaration says `dynamic_requests = false` (probe c10_v6_nodyn, CE10062).
+    this.accountCurrencyStatic = this.version === 5 ? setting !== "true" : this.version === 6 && setting === "false";
+    if (this.accountCurrencyStatic) this.accountCurrencyNames = this.namesDerivedFrom(root, "strategy.account_currency");
+  }
+
+  /** v5 static requests: the variables whose value comes (transitively) from `strategy.account_currency`, by the scope that holds each. */
+  private accountCurrencyNames = new Map<string, Set<any>>();
+  private accountCurrencyStatic = false;
+
+  /** The innermost block or function that holds `node`, `null` at script scope. */
+  private holderOf(node: any): any {
+    for (let p = node.parent; p; p = p.parent) {
+      if (isRule(p, "Local_stmts_multilineContext") || isRule(p, "Fun_body_singlelineContext")
+          || isRule(p, "Fun_def_singlelineContext") || isRule(p, "Fun_def_multilineContext")) return p;
     }
+    return null;
+  }
+
+  /**
+   * The holder (see `holderOf`) of the declaration `name` means where `from` reads it, `undefined` when none up to the
+   * function's edge binds it; a parameter answers its function.
+   */
+  private resolveHolder(name: string, from: any, declared: Map<string, Set<any>>): any {
+    const held = declared.get(name);
+    for (let p = from.parent; ; p = p.parent) {
+      if (held?.has(p ?? null)) return p ?? null;
+      if (!p) return undefined;
+      if (isRule(p, "Fun_def_singlelineContext") || isRule(p, "Fun_def_multilineContext")) {
+        let params: string[] = [];
+        try { params = this.paramNames(p.fun_head()); } catch { /* no parameters */ }
+        return params.includes(name) ? p : undefined;
+      }
+    }
+  }
+
+  /**
+   * Names defined or assigned from an expression mentioning `seed` or a name already collected (to a fixed point), each
+   * with the scopes whose binding of the name is derived: a same-named variable in another scope is not.
+   */
+  protected namesDerivedFrom(root: any, seed: string): Map<string, Set<any>> {
+    const defs: Array<{ name: string; text: string; node: any }> = [];
+    const declared = new Map<string, Set<any>>();
+    const walk = (n: any): void => {
+      if (!n) return;
+      if (isRule(n, "Var_defContext")) {
+        const name = n.id().getText();
+        defs.push({ name, text: n.arith_expr().getText(), node: n });
+        const held = declared.get(name) ?? new Set<any>();
+        held.add(this.holderOf(n));
+        declared.set(name, held);
+      } else if (isRule(n, "Var_assignContext") && n.id?.()) defs.push({ name: n.id().getText(), text: n.getText(), node: n });
+      for (let i = 0; i < (n.getChildCount?.() ?? 0); i++) walk(n.getChild(i));
+    };
+    walk(root);
+    const out = new Map<string, Set<any>>();
+    const derivedAt = (v: string, from: any): boolean => {
+      const holder = this.resolveHolder(v, from, declared);
+      return holder !== undefined && !!out.get(v)?.has(holder);
+    };
+    const mentions = (text: string, from: any) => text.includes(seed)
+      || [...out.keys()].some(v => new RegExp(`(^|[^\\w.])${v}($|[^\\w])`).test(text) && derivedAt(v, from));
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const { name, text, node } of defs) {
+        // A `:=` marks the binding it assigns; a declaration marks itself.
+        const holder = isRule(node, "Var_defContext") ? this.holderOf(node) : this.resolveHolder(name, node, declared);
+        if (holder === undefined || out.get(name)?.has(holder) || !mentions(text, node)) continue;
+        const set = out.get(name) ?? new Set<any>();
+        set.add(holder);
+        out.set(name, set);
+        changed = true;
+      }
+    }
+    this.accountCurrencyDeclared = declared;
+    return out;
+  }
+
+  private accountCurrencyDeclared = new Map<string, Set<any>>();
+
+  /** Is `name`, read at `from`, a variable derived from `strategy.account_currency`? */
+  private isAccountCurrencyName(name: string, from: any): boolean {
+    const holder = this.resolveHolder(name, from, this.accountCurrencyDeclared);
+    return holder !== undefined && !!this.accountCurrencyNames.get(name)?.has(holder);
   }
 
   /** An `indicator()` must display something (log.* counts: a log-only script loads). */
@@ -627,9 +791,13 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     if (declarationName(root) === "indicator" && !hasIndicatorOutput(root)) {
       throw this.err(
         { start: { line: 1, column: 0 } } as any,
-        "An indicator must contain at least one of the following: any `plot*()` function, " +
-        "`barcolor()`, `bgcolor()`, `hline()`, `alertcondition()`, or any drawing " +
-        "(line, label, box, table, polyline).",
+        this.version === 6
+          ? 'An indicator must contain at least one of the following: any "plot*()" function, ' +
+            '"barcolor()", "bgcolor()", "hline()", "alertcondition()", or any drawing ' +
+            "(line, label, box, table, polyline).(CE10246)"
+          : "An indicator must contain at least one of the following: any `plot*()` function, " +
+            "`barcolor()`, `bgcolor()`, `hline()`, `alertcondition()`, or any drawing " +
+            "(line, label, box, table, polyline).",
       );
     }
   }
@@ -642,6 +810,25 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     const pos: any[] = args?.pos_args?.() ? this.positionalArgs(args.pos_args()) : [];
     const kw: any[] = args?.kw_args?.()?.kw_arg?.() ?? [];
     const kwValue = (n: string) => kw.find((k: any) => k.id().getText() === n)?.arith_expr?.();
+
+    if (this.accountCurrencyStatic && name.startsWith("request.") && args) {
+      // TradingView (captures 21c72ea552, 3c37cf5a4a, a44e7bd84d, probes c10_*): a request argument built from
+      // strategy.account_currency needs dynamic requests. Written directly as `currency =` it is accepted (c10_v5_direct_nodyn);
+      // a variable derived from it, or a ticker string built from it, is not.
+      const direct = kw.find((k: any) => k.id().getText() === "currency" && k.arith_expr?.()?.getText() === "strategy.account_currency");
+      const text = direct ? args.getText().replace(direct.getText(), "") : args.getText();
+      if (text.includes("strategy.account_currency")
+          || [...this.accountCurrencyNames.keys()].some(v => new RegExp(`(^|[^\\w.])${v}($|[^\\w])`).test(text) && this.isAccountCurrencyName(v, ctx))) {
+        throw this.err(
+          ctx,
+          this.version === 6
+            ? 'strategy.account_currency cannot be used with any parameter of the "request.*()" functions. ' +
+              'Use "dynamic_requests" argument with "true" in the "strategy()" function to avoid this error.(CE10062)'
+            : "'strategy.account_currency' cannot be used with any parameter of the `request.*()` functions. " +
+              "Use `dynamic_requests` argument with `true` in the `strategy()` function to avoid this error.",
+        );
+      }
+    }
 
     if (this.version === 5 && this.v5StaticRequests) {
       // Lexical only: TradingView accepts a call to a user function that
@@ -680,19 +867,48 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       }
     }
 
+    // TradingView compiler, vprobe-drawings2-2026-12 fna_v5/fna_v6/fna2_v6 (v5 and v6): a bare `na`
+    // has no type to format, so a literal `na` among str.format's values is refused.
+    if (name === "str.format" && pos.slice(1).some((a: any) => a.getText() === "na")) {
+      throw this.err(ctx, this.version === 5 ? "Wrong type name: 'na'" : 'Wrong type name: "na"(CE10204)');
+    }
+
+    // TradingView compiler, prod-errors 2026-12 (v5 and v6): plain input() has no
+    // `type` (the v4 `input(…, type=input.timeframe)` form) and no range arguments.
+    if (name === "input" && !this.userFunctions.has("input")) {
+      const qq = this.version === 5 ? "'" : '"';
+      if (kwValue("type")) {
+        throw this.err(ctx, `The ${qq}input${qq} function does not have an argument with the name ${qq}type${qq}`);
+      }
+      if (kwValue("minval") || kwValue("maxval") || kwValue("step")) {
+        throw this.err(
+          ctx,
+          `The arguments ${qq}maxval${qq}, ${qq}minval${qq}, and ${qq}step${qq} cannot be used with the input() function. ` +
+          `You can use the input.int() or input.float() functions to specify a range of input data values`,
+        );
+      }
+    }
+
     if (name === "input.string") {
       const defval = pos[0] ?? kwValue("defval");
-      if (defval && isColorExpression(defval)) {
+      // A name declared only as a color (`GREEN = #089981`) is a const color too: TradingView
+      // rejects input.string(GREEN, ...) with the same error (captures 2457eb14ab, 43291308b9, dbb1614690).
+      const named = defval && isRule(unwrap(defval), "IdContext") && this.colorOnlyVars.get(unwrap(defval).getText()) === true;
+      if (defval && (isColorExpression(defval) || named)) {
         const qq = this.version === 5 ? "'" : '"';
         const text = unwrap(defval).getText();
         throw this.err(
           ctx,
           `Cannot call ${qq}input.string${qq} with argument ${qq}defval${qq}=${qq}${text}${qq}. ` +
-          `An argument of ${qq}const color${qq} type was used but a ${qq}const string${qq} is expected.`,
+          `An argument of ${qq}${named ? "const" : /^#/.test(text) ? "literal" : "const"} color${qq} type was used but a ${qq}const string${qq}${qq === '"' ? "  " : " "}is expected.` +
+          (this.version === 6 ? "(CE10123)" : ""),
         );
       }
     }
   }
+
+  /** Names whose every declaration is a color expression (false once any is not). */
+  protected colorOnlyVars = new Map<string, boolean>();
 
   /** Walks the whole tree for `type` and `method` declarations. */
   protected collectDeclarations(root: any): void {
@@ -709,6 +925,11 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       }
       if (isRule(n, "Enum_def_stmtContext")) {
         this.userEnums.set(n.id().getText(), this.enumFieldsOf(n));
+      }
+      if (isRule(n, "Var_defContext")) {
+        const nm = n.id().getText();
+        const isColor = isColorExpression(n.arith_expr());
+        this.colorOnlyVars.set(nm, isColor && this.colorOnlyVars.get(nm) !== false);
       }
       // A FUNCTION declared more than once is an overload set. Collected in
       // the same pass, and skipped inside a method declaration — a method's
@@ -730,6 +951,13 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
         if (inner) {
           const name = inner.id().getText();
           this.userMethods.add(name);
+          // A repeat that differs only in qualifiers, with the same body, is one
+          // method (see visitMethod_def_stmt): registered once.
+          const key = `${name}/${this.receiverTypeOf(inner)}/${this.overloadSuffix(this.overloadOf(inner), false)}`;
+          const body = this.methodBodyText(inner);
+          if (this.definedMethodBodies.get(key) === body) { /* already registered */ }
+          else {
+          if (!this.definedMethodBodies.has(key)) this.definedMethodBodies.set(key, body);
           // Collected HERE rather than at the definition, because Pine permits
           // forward references: `a.getType()` may appear above the overload it
           // resolves to, and the call site has to know the whole set.
@@ -739,6 +967,7 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
           const sigs = this.methodSignatures.get(name) ?? [];
           sigs.push({ receiver: this.receiverTypeOf(inner), sig: this.overloadOf(inner) });
           this.methodSignatures.set(name, sigs);
+          }
         }
       }
       const count = n.getChildCount?.() ?? 0;
@@ -814,6 +1043,19 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
   /** Rejects a declaration or reference that names one of v5's reserved words. */
   protected enforceNotReserved(name: string, ctx: SourceLocated): void {
     if (!RESERVED.has(name)) return;
+    // `do` is a name at v5 and v6 wherever it is not DECLARED: a tuple target (`[do, x] = f()`), a read, and `:=` are
+    // fine, while `do = …`, a typed declaration, a parameter and a function name are refused (probes c8_*, x_c8_*).
+    if (name === "do") {
+      const parent = (ctx as any).parent;
+      const kind = parent?.constructor?.name;
+      const declares = ((kind === "Var_defContext" || kind === "Fun_def_singlelineContext" || kind === "Fun_def_multilineContext")
+          && parent.id?.() === ctx)
+        || kind === "Fun_paramContext" || kind === "Fun_headContext";
+      if (!declares) return;
+      throw this.err(ctx, this.version === 6
+        ? `"do" cannot be used as a variable or function name.(CE10150)`
+        : `'do' cannot be used as a variable or function name.`);
+    }
     throw this.err(
       ctx,
       `'${name}' is a reserved word in Pine Script v${this.version} and cannot be used as an ` +
@@ -863,7 +1105,7 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     // inherited code cannot take: `visitId` in the v1 base rejects any dotted
     // name whose root is not a known namespace, because before v5 there was no
     // other thing a dotted name could be.
-    const fieldRead = this.emitFieldChain(text);
+    const fieldRead = this.emitFieldChain(text, ctx);
     if (fieldRead) return fieldRead;
 
     // A name this script DECLARES, inside a library, is emitted scoped. The
@@ -882,7 +1124,10 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     // `{ opsv2_$lib$st$stop: … }`, which no parameter answers: the stop was
     // dropped and the order filled at market.
     if (this.nameScope && !text.includes(".") && !isKeywordArgumentName(ctx) && this.isReceiverName(text)
-        && this.visibleAt(text, ctx as any)) {
+        && this.visibleAt(text, ctx as any)
+        // A name bound only as a function (`export high() =>`) is not a value:
+        // the bare `high` read in that library is still the built-in series.
+        && !(this.scopes.functions.has(text) && this.scopes.values && !this.scopes.values.has(text))) {
       return this.localName(text);
     }
 
@@ -902,7 +1147,7 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
    * would reject that script and reading it the other way would silently give
    * `na` instead.
    */
-  protected emitFieldChain(text: string): string | null {
+  protected emitFieldChain(text: string, ctx?: any): string | null {
     const dot = text.indexOf(".");
     if (dot <= 0) return null;
 
@@ -926,9 +1171,14 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       return `${this.enumFactory(root)}[${JSON.stringify(field)}]`;
     }
 
-    if (this.namespaceRoots.has(root)) return null;
-
-    if (this.importAliases.has(root)) {
+    // A parameter or variable named like a namespace (`ValueAreaDisplay display`,
+    // `WindowRuntime runtime`) is that value where it is visible, for a member
+    // the namespace itself lacks: `display.vahLine` is a field read (TradingView
+    // compiles both, parity set 2026-12). A real member still wins.
+    if (this.namespaceRoots.has(root)) {
+      const known = !!this.registry[text] || Object.keys(this.registry).some(k => k.startsWith(text + "."));
+      if (known || !ctx || !this.scopes.functionScoped.has(root) || !this.shadowsNamespace(root, ctx)) return null;
+    } else if (this.importAliases.has(root)) {
       // `Signal.State.long` — an enum the imported library exports. The member
       // list came back with the library, so a typo is caught here rather than
       // reading `undefined` off the namespace object.
@@ -955,10 +1205,26 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     if (!this.isReceiverName(root)) return null;
 
     let js = this.localName(root);
+    let type = this.typeOfName(root);
     for (const part of text.slice(dot + 1).split(".")) {
-      js = `ctx.field(${js}, ${JSON.stringify(part)})`;
+      js = this.fieldReadJs(js, part, type);
+      type = this.fieldTypeOf(type, part);
     }
     return js;
+  }
+
+  /**
+   * `ctx.field(target, "part", "Type")`. The declared type of the target names it in TradingView's
+   * RE10041 text ("Cannot access the 'P.v' field of an undefined object"); omitted where unknown.
+   */
+  protected fieldReadJs(target: string, part: string, targetType: string | null): string {
+    const named = targetType !== null && this.userFieldTypes.has(normaliseType(targetType)) ? normaliseType(targetType) : null;
+    return `ctx.field(${target}, ${JSON.stringify(part)}${named ? `, ${JSON.stringify(named)}` : ""})`;
+  }
+
+  /** The declared type of `part` on a `type` value, or null. */
+  protected fieldTypeOf(type: string | null, part: string): string | null {
+    return type === null ? null : this.userFieldTypes.get(normaliseType(type))?.get(part) ?? null;
   }
 
   /**
@@ -975,17 +1241,23 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     const text = ctx.id().getText();
     const dot = text.indexOf(".");
 
+    const root0 = dot > 0 ? text.slice(0, dot) : "";
     const isFieldWrite = dot > 0
-      && !this.namespaceRoots.has(text.slice(0, dot))
+      && (!this.namespaceRoots.has(root0)
+          // `display.poc := poc` with a parameter `ValueAreaDisplay display`: see emitFieldChain.
+          || (!this.registry[text] && this.scopes.functionScoped.has(root0) && this.shadowsNamespace(root0, ctx)))
       && !this.importAliases.has(text.slice(0, dot))
       && this.isReceiverName(text.slice(0, dot));
 
     if (!isFieldWrite) return super.visitVar_assign(ctx as any);
 
     const parts = text.split(".");
+    if (this.isDeadFieldWrite(ctx, parts[0])) return "undefined";
     let target = this.localName(parts[0]);
+    let targetType = this.typeOfName(parts[0]);
     for (let i = 1; i < parts.length - 1; i++) {
-      target = `ctx.field(${target}, ${JSON.stringify(parts[i])})`;
+      target = this.fieldReadJs(target, parts[i], targetType);
+      targetType = this.fieldTypeOf(targetType, parts[i]);
     }
     const field = parts[parts.length - 1];
 
@@ -995,10 +1267,69 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     const op = this.compoundOperatorOf(ctx as any);
     const value = this.visit(ctx.arith_expr());
     const next = op
-      ? this.compoundValue(op, `ctx.field(${target}, ${JSON.stringify(field)})`, value)
+      ? this.compoundValue(op, this.fieldReadJs(target, field, targetType), value)
       : value;
 
-    return `ctx.setField(${target}, ${JSON.stringify(field)}, ${next})`;
+    return `ctx.setField(${target}, ${JSON.stringify(field)}, ${next}${targetType !== null && this.userFieldTypes.has(normaliseType(targetType)) ? `, ${JSON.stringify(normaliseType(targetType))}` : ""})`;
+  }
+
+  /**
+   * A script-scope `p.x := …` where `p` is declared `= na` and nothing else in the script names it but
+   * that declaration and other field writes: TradingView drops it, so `var P p = na` then `p.x := 5` runs without an error
+   * (b9_assign_v6; b9_assign2 reads `na(p)` and does raise RE10041). Probed at v6 only. At any statement depth, an `if`
+   * body included (vprobe-open2 n3_deadif_v5/v6).
+   */
+  protected isDeadFieldWrite(ctx: any, root: string): boolean {
+    let top: any = ctx;
+    while (top.parent) top = top.parent;
+    return this.declaredNa(top, root) && !this.readsName(top, root);
+  }
+
+  /** `request.security_lower_tf` keeps its own wording: TradingView's v2-v4 texts (vprobe-open2 ma_*) were not probed at v5. */
+  protected override mutableSecurityMessage(name: string, _viaFunction: boolean): string {
+    return `cannot use mutable variable '${name}' as an argument for security(). ` +
+      `Wrap the calculation in a function and pass the function call instead.`;
+  }
+
+  /** A dead field write, last in its block, hands nothing back: its trailing `return p.v` would be the read that raises. */
+  protected override trailingValueName(content: any): string | null {
+    const assign: any = content.var_assign?.();
+    const text: string = assign?.id?.()?.getText?.() ?? "";
+    const dot = text.indexOf(".");
+    if (dot > 0 && this.isDeadFieldWrite(assign, text.slice(0, dot))) return null;
+    return super.trailingValueName(content);
+  }
+
+  /** Is `name` declared with `= na` as its initialiser (and so never an alias of another object)? */
+  protected declaredNa(node: any, name: string): boolean {
+    if (!node) return false;
+    if (isRule(node, "Var_defContext") && node.id().getText() === name && node.arith_expr?.()?.getText() === "na") return true;
+    const count = node.getChildCount?.() ?? 0;
+    for (let i = 0; i < count; i++) {
+      if (this.declaredNa(node.getChild(i), name)) return true;
+    }
+    return false;
+  }
+
+  /** Is `name` named under `node` other than as a declaration's or a write's target? */
+  protected readsName(node: any, name: string): boolean {
+    if (!node) return false;
+    if (isRule(node, "Var_defContext") || isRule(node, "Var_assignContext")) {
+      // The target `id` is not a read; the initialiser or right-hand side may be.
+      const count = node.getChildCount?.() ?? 0;
+      for (let i = 0; i < count; i++) {
+        const child = node.getChild(i);
+        if (child === node.id?.()) continue;
+        if (this.readsName(child, name)) return true;
+      }
+      return false;
+    }
+    if (isRule(node, "IdContext") && String(node.getText()).split(".")[0] === name) return true;
+    const count = node.getChildCount?.() ?? 0;
+    for (let i = 0; i < count; i++) {
+      if (this.readsName(node.getChild(i), name)) return true;
+    }
+    return false;
   }
 
   /**
@@ -1127,7 +1458,78 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
   // ── Calls ─────────────────────────────────────────────────────────────────
 
   override visitFun_call(ctx: Fun_callContext): string {
+    const pushed = this.pushTarget(ctx);
+    if (pushed !== null && this.isDeadPush(ctx, pushed)) return this.emitDeadPush(ctx);
     return this.emitCallChain(this.emitBaseCall(ctx), ctx);
+  }
+
+  /**
+   * A dropped push still evaluates the values it would push: `array.push(lines, line.new(...))` draws the line
+   * (e6-q-pushunused), only the push itself is gone.
+   */
+  protected emitDeadPush(ctx: any): string {
+    const args: any = ctx.fun_actual_args?.();
+    const pos: any[] = args?.pos_args?.()?.pos_arg?.() ?? [];
+    const own = String(ctx.id().getText()) === "array.push" ? pos.slice(1) : pos;
+    const kws: any[] = args?.kw_args?.()?.kw_arg?.() ?? [];
+    const values = [
+      ...own.map(a => this.visit(a) as string),
+      ...kws.filter(k => String(k.id().getText()) !== "id")
+        .map(k => this.visit(k.arith_expr?.() ?? k.arith_exprs()) as string),
+    ];
+    return values.length ? `(${values.join(", ")}, undefined)` : "undefined";
+  }
+
+  /** The array name `array.push(xs, …)` or `xs.push(…)` pushes onto, or null. */
+  protected pushTarget(node: any): string | null {
+    if (!isRule(node, "Fun_callContext") || (node.call_suffix?.() ?? []).length > 0) return null;
+    const name = String(node.id().getText());
+    if (name === "array.push") {
+      const first = node.fun_actual_args?.()?.pos_args?.()?.pos_arg?.(0);
+      const text = first ? String(first.getText()) : "";
+      return /^[A-Za-z_]\w*$/.test(text) ? text : null;
+    }
+    const m = /^([A-Za-z_]\w*)\.push$/.exec(name);
+    return m && !this.namespaceRoots.has(m[1]) && !this.importAliases.has(m[1]) ? m[1] : null;
+  }
+
+  /**
+   * `array.push(lines, l)` onto a `var line[] lines = na` that nothing else in the script reads: TradingView drops
+   * the push, as it drops a dead field write (isDeadFieldWrite), so it raises no "id of array is na" error
+   * (r3a e6-q-pushunused v5/v6). Reading the array anywhere, `na(lines)` on the last bar, keeps it, and the push on
+   * na raises RE10052 on bar 0 (e6-r-pushread v5/v6).
+   */
+  protected isDeadPush(ctx: any, root: string): boolean {
+    let top: any = ctx;
+    while (top.parent) top = top.parent;
+    return this.declaredNa(top, root) && !this.readsNameBesidePushes(top, root);
+  }
+
+  /** readsName, not counting the pushes onto `name` themselves (their other arguments still count). */
+  protected readsNameBesidePushes(node: any, name: string): boolean {
+    if (!node) return false;
+    if (this.pushTarget(node) === name) {
+      const args: any = node.fun_actual_args?.();
+      if (!args) return false;
+      const pos: any[] = args.pos_args?.()?.pos_arg?.() ?? [];
+      const own = String(node.id().getText()) === "array.push" ? pos.slice(1) : pos;
+      return own.some(a => this.readsName(a, name)) || this.readsName(args.kw_args?.() ?? null, name);
+    }
+    if (isRule(node, "Var_defContext") || isRule(node, "Var_assignContext")) {
+      const count = node.getChildCount?.() ?? 0;
+      for (let i = 0; i < count; i++) {
+        const child = node.getChild(i);
+        if (child === node.id?.()) continue;
+        if (this.readsNameBesidePushes(child, name)) return true;
+      }
+      return false;
+    }
+    if (isRule(node, "IdContext") && String(node.getText()).split(".")[0] === name) return true;
+    const count = node.getChildCount?.() ?? 0;
+    for (let i = 0; i < count; i++) {
+      if (this.readsNameBesidePushes(node.getChild(i), name)) return true;
+    }
+    return false;
   }
 
   /** The call itself, before any `.method()` chained onto its result. */
@@ -1154,6 +1556,7 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     // message rather than "opsv2_study is not a function".
     this.enforceRenamedInV5(name, ctx);
     this.enforceEditorCallRules(name, ctx);
+    if (this.version === 5) this.enforceSimpleLength(name, ctx as any);
 
     // Both members of the security family defer their `expression`: it is
     // evaluated in the REQUESTED context, not this one, so it has to reach the
@@ -1271,7 +1674,12 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     // reaches is settled by its arguments, not by the name.
     if ((this.functionOverloads.get(name)?.length ?? 0) + (this.methodSignatures.get(name)?.length ?? 0) > 1) return;
     if (arity !== undefined && !(name in this.registry)) {
-      if (arity !== ids.length) {
+      if (arity !== ids.length && !this.dropsTrailingTupleValues(arity, ids.length, name)) {
+        if (ids.length < arity) throw this.tupleCountMismatch(ctx, arity, ids.length);
+        // TradingView's text for a conditional tuple read into too many variables (probes w_c7_v5/v6_param_if_more).
+        if (this.scopes.conditionalTupleFunctions?.has(name)) {
+          throw this.err(ctx, `Syntax error: Array index out of bounds! Array size is ${arity} index is ${arity}` + (this.version === 6 ? "(CE10239)" : ""));
+        }
         throw this.err(ctx, `'${name}' returns ${arity} values, but you provided ${ids.length} variables.`);
       }
       return;
@@ -1308,11 +1716,14 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     const suffixes = ctx.call_suffix?.() ?? [];
     if (suffixes.length === 0) return super.visitAtom(ctx);
     let js = ctx.LPAR?.() ? `(${this.visit(ctx.arith_expr())})` : `(${this.visit(ctx.literal())})`;
-    // A literal's type is plain from its text; a parenthesised value's is not.
-    let type = ctx.LPAR?.() ? null : this.argumentType(ctx.literal());
+    // A literal's type is plain from its text; a parenthesised value's is, for `(p[1])`, `p`'s.
+    let type = ctx.LPAR?.() ? this.typeOfInitialiser(ctx.arith_expr()) : this.argumentType(ctx.literal());
+    // A literal is a const; a parenthesised value is judged by what it reads.
+    let series = ctx.LPAR?.() ? this.argIsSeries(ctx.arith_expr()) : false;
     for (const suffix of suffixes) {
-      js = this.emitChainedMethod(js, suffix, type);
+      js = this.emitChainedMethod(js, suffix, type, series);
       type = null;
+      series = true;
     }
     return js;
   }
@@ -1354,17 +1765,25 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     // The base call's type, where its text states one — `B.new(…)`,
     // `array.new<float>(…)`, `xs.copy()` — so the first link's method is
     // resolved by receiver like a named one. Later links' are not known.
-    let type = this.typeOfInitialiser(ctx);
+    // Only the base call's text: `a.get(0).v` reads `.v` of an element of `a`, while the whole is not one.
+    const whole = ctx.getText();
+    const links = (((ctx as any).call_suffix?.() ?? []) as Call_suffixContext[]).map(sfx => sfx.getText()).join("");
+    let type = this.typeOfInitialiser(ctx, links && whole.endsWith(links) ? whole.slice(0, whole.length - links.length) : whole);
+    // The first link's receiver is the base call: a series when it reads one (`str.tostring(bar_index).ann()`).
+    let series = /^(ta|request)\./.test(ctx.id().getText()) || this.argIsSeries(ctx.id()) || this.argSeriesFlags((ctx as any).fun_actual_args?.() ?? null).some(Boolean);
     for (const suffix of (ctx as any).call_suffix?.() ?? []) {
-      js = this.emitChainedMethod(js, suffix as Call_suffixContext, type);
+      js = this.emitChainedMethod(js, suffix as Call_suffixContext, type, series);
       type = null;
+      series = true;
     }
     return js;
   }
 
 
   /** One `.method(args)` — or `.field` — applied to an already-emitted receiver. */
-  protected emitChainedMethod(receiver: string, ctx: Call_suffixContext, receiverType: string | null = null): string {
+  protected emitChainedMethod(
+    receiver: string, ctx: Call_suffixContext, receiverType: string | null = null, receiverSeries = true,
+  ): string {
     // `getText()`, not `visit`: this is a METHOD NAME, and visiting it as an
     // identifier would run it through the undeclared-identifier guard and the
     // rename table, neither of which is about a method.
@@ -1381,12 +1800,10 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     // `.value` reads through the same accessor.
     const parts = ctx.id().getText().split(".");
     const method = ctx.LPAR() ? parts.pop()! : "";
-    const field = (js: string, part: string) => `ctx.field(${js}, ${JSON.stringify(part)})`;
-    receiver = parts.reduce(field, receiver);
     // Each field read follows its declared type, as typeOfPath does.
     for (const part of parts) {
-      receiverType = receiverType === null ? null
-        : this.userFieldTypes.get(normaliseType(receiverType))?.get(part) ?? null;
+      receiver = this.fieldReadJs(receiver, part, receiverType);
+      receiverType = this.fieldTypeOf(receiverType, part);
     }
     if (!method) return receiver;
 
@@ -1406,15 +1823,24 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       // name. Its type is known only where the caller could read it off the
       // source; otherwise the dispatcher decides at run time.
       const count = this.argumentCount(ctx.fun_actual_args?.() ?? null);
-      const overload = this.resolveOverload(method, receiverType, ctx as SourceLocated, count);
+      const overload = this.resolveOverload(
+        method, receiverType, ctx as SourceLocated, count, this.argSeriesFlags(ctx.fun_actual_args?.() ?? null, receiverSeries));
       // A receiver type no declaration takes: the library's or built-in method.
-      if (overload !== LIBRARY_METHOD) return this.emitUserChainedCall(overload, method, at, receiver, tail);
+      if (overload !== LIBRARY_METHOD) {
+        if (overload === null && !this.functionOverloads.has(method)) {
+          const fn = this.funcName(method);
+          return this.objectMethodCall(`"${fn}${at}"`, at, fn, (this.methodSignatures.get(method) ?? []).map(m => m.receiver), method, receiverType, receiver, tail);
+        }
+        return this.emitUserChainedCall(overload, method, at, receiver, tail);
+      }
     }
 
-    const owner = this.libraryMethods.get(method);
+    const owner = this.libraryOwner(method, receiverType);
     if (owner !== undefined && this.libraryTakes(method, receiverType, this.argumentCount(ctx.fun_actual_args?.() ?? null))) {
-      const fn = `${this.libraryNamespace(owner)}[${JSON.stringify(method)}]`;
-      return `ctx.call("${method}${at}", ${fn}, ${receiver}${tail})`;
+      // Not the bare method name: `Context.call` looks the id up in the built-in
+      // registry, and a library method that a built-in also spells (`input`) was
+      // handed `input()`'s parameters, so its receiver arrived as `defval`.
+      return this.libraryMethodCall(`"lib:${owner}.${method}${at}"`, at, owner, method, receiverType, receiver, tail);
     }
 
     return `ctx.builtinMethod("${at}", ${receiver}, ${JSON.stringify(method)}${tail})`;
@@ -1497,6 +1923,27 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       return this.emitMethodCall(root, tail, ctx);
     }
     if (this.namespaceRoots.has(root)) return this.emitNamespaceValueMethod(name, ctx);
+    // A user method called on a built-in VALUE: `volume.format_vol()` with
+    // `method format_vol(float vol)` declared. TradingView compiles it (parity
+    // set 2026-12); `volume` is a series float like any other receiver.
+    if (!this.isReceiverName(root) && !tail.includes(".") && this.userMethods.has(tail)) {
+      if (RUNTIME_GLOBALS.has(root)) {
+        // An int receiver gets no int -> float promotion: `bar_index.twice()` is refused for a method declared
+        // only for `float`, while `volume.twice()` is accepted (probes c4_v5/v6_method_volume, x_c4_*).
+        const sigs = this.methodSignatures.get(tail) ?? [];
+        if (root === "bar_index" && !this.libraryMethods.has(tail) && sigs.length > 0
+            && sigs.every(o => normaliseType(o.receiver) === "float")) {
+          throw this.err(ctx, this.version === 6
+            ? `Could not find method or method reference 'bar_index.${tail}'(CE10271)`
+            : `Could not find method or method reference '${tail}' for 'bar_index'`);
+        }
+        return this.emitValueMethodCall(`${this.PREFIX}${root}`, root === "bar_index" || root === "n" ? "int" : "float", tail, ctx);
+      }
+    }
+    // A user method on a built-in series (`close.m(89)`) compiles on TradingView (vprobe-plots3-2026-12 intm-v5/v6).
+    if (!this.isReceiverName(root) && !tail.includes(".") && this.userMethods.has(tail) && BUILTIN_SERIES.has(root)) {
+      return this.emitMethodCall(root, tail, ctx);
+    }
     if (!this.isReceiverName(root)) return null;
 
     return this.emitMethodCall(root, tail, ctx);
@@ -1535,6 +1982,14 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
 
       const method = parts[take];
       const rest = parts.slice(take + 1);
+      // A method the script (or a library it imports) declares, called on a
+      // built-in value: `line.all.clean()` with `method clean(array<line> aL)`.
+      // The built-in dispatcher knows only built-in methods and raised
+      // "'array' has no method 'clean'".
+      if (rest.length === 0 && (this.userMethods.has(method) || this.libraryMethods.has(method))) {
+        const kind = /^(line|label|box|table|polyline|linefill)\.all$/.exec(receiver)?.[1];
+        return this.emitValueMethodCall(read, kind ? `array<${kind}>` : null as any, method, ctx);
+      }
       const args = this.withCallee(
         method,
         () => (ctx.fun_actual_args() ? this.visit(ctx.fun_actual_args()!) : ""),
@@ -1655,10 +2110,12 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     const fields = cut > 0 ? method.slice(0, cut).split(".") : [];
     const name = cut > 0 ? method.slice(cut + 1) : method;
 
-    const target = fields.reduce(
-      (js, field) => `ctx.field(${js}, ${JSON.stringify(field)})`,
-      this.localName(receiver),
-    );
+    let target = this.localName(receiver);
+    let targetType = this.typeOfName(receiver);
+    for (const field of fields) {
+      target = this.fieldReadJs(target, field, targetType);
+      targetType = this.fieldTypeOf(targetType, field);
+    }
     const args = this.withCallee(
       name,
       () => (ctx.fun_actual_args() ? this.visit(ctx.fun_actual_args()!) : ""),
@@ -1680,12 +2137,18 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       const overload = this.resolveOverload(
         name, this.typeOfPath(receiver, fields), ctx as SourceLocated,
         this.argumentCount(ctx.fun_actual_args?.() ?? null),
+        this.argSeriesFlags(ctx.fun_actual_args?.() ?? null, fields.length === 0 ? this.nameIsSeries(receiver) : true),
       );
       // The EMITTED name in the id, for the reason `emitChainedMethod` gives:
       // `Context.call` resolves the callee's metadata from it, and a user
       // method may share a name with a built-in.
       if (overload !== LIBRARY_METHOD) {
         const fn = overload ?? this.funcName(name);
+        // A receiver of no known type: an array's `size()` beside a library's own `size(Buffer self)`.
+        if (overload === null && !this.functionOverloads.has(name)) {
+          const at = this.getLocId(ctx as SourceLocated);
+          return this.objectMethodCall(`"${fn}${at}"`, at, fn, (this.methodSignatures.get(name) ?? []).map(m => m.receiver), name, this.typeOfPath(receiver, fields), target, tail);
+        }
         return `ctx.call("${fn}${this.getLocId(ctx as SourceLocated)}", ${fn}, ${target}${tail})`;
       }
     }
@@ -1693,11 +2156,10 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     // A method this script imported rather than declared. Checked after the
     // local one so a script can shadow a library's method, which is the same
     // precedence every other name follows.
-    const owner = this.libraryMethods.get(name);
+    const owner = this.libraryOwner(name, this.typeOfPath(receiver, fields));
     if (owner !== undefined && this.libraryTakes(
       name, this.typeOfPath(receiver, fields), this.argumentCount(ctx.fun_actual_args?.() ?? null))) {
-      const fn = `${this.libraryNamespace(owner)}[${JSON.stringify(name)}]`;
-      return `ctx.call(${callId}, ${fn}, ${target}${tail})`;
+      return this.libraryMethodCall(callId, this.getLocId(ctx as SourceLocated), owner, name, this.typeOfPath(receiver, fields), target, tail);
     }
 
     return `ctx.builtinMethod("${this.getLocId(ctx as SourceLocated)}", ${target}, ` +
@@ -1721,10 +2183,12 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
         return `ctx.call("${fn}${at}", ${fn}, ${receiver}${tail})`;
       }
     }
-    const owner = this.libraryMethods.get(method);
+    const owner = this.libraryOwner(method, receiverType);
     if (owner !== undefined && this.libraryTakes(method, receiverType, this.argumentCount(ctx.fun_actual_args?.() ?? null))) {
-      const fn = `${this.libraryNamespace(owner)}[${JSON.stringify(method)}]`;
-      return `ctx.call("${method}${at}", ${fn}, ${receiver}${tail})`;
+      // Not the bare method name: `Context.call` looks the id up in the built-in
+      // registry, and a library method that a built-in also spells (`input`) was
+      // handed `input()`'s parameters, so its receiver arrived as `defval`.
+      return this.libraryMethodCall(`"lib:${owner}.${method}${at}"`, at, owner, method, receiverType, receiver, tail);
     }
     return `ctx.builtinMethod("${at}", ${receiver}, ${JSON.stringify(method)}${tail})`;
   }
@@ -1760,10 +2224,13 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     const text = String(node.getText()).replace(/^\(+|\)+$/g, "");
     if (!/^-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?$/.test(text) || /^-?\d+$/.test(text)) return;
     const qq = this.version === 5 ? "'" : '"';
+    // v6 (vprobe-plots3-2026-12 ce3/pr6_*): CE10123 at the argument, with two spaces before "is expected" (an empty
+    // `{typePostfix}`), in the method form too. v5 is reported at the call, with one space.
+    const gap = this.version === 5 ? " " : "  ";
     throw this.err(
-      ctx,
+      this.version === 5 ? ctx : node,
       `Cannot call ${qq}array.${fn}${qq} with argument ${qq}index${qq}=${qq}${text}${qq}. ` +
-      `An argument of ${qq}literal float${qq} type was used but a ${qq}series int${qq} is expected.`,
+      `An argument of ${qq}literal float${qq} type was used but a ${qq}series int${qq}${gap}is expected.`,
     );
   }
 
@@ -1806,6 +2273,7 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       min: params.filter((p: any) => !p.DEFINE?.()).length,
       max: params.length,
       types: params.map((p: any) => p.field_type?.()?.getText() ?? null),
+      quals: params.map((p: any) => (p.type_qual?.()?.getText() as "const" | "simple" | "series" | undefined) ?? null),
     };
   }
 
@@ -1817,9 +2285,66 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
    * is. A name with a single definition gets no suffix at all, so nothing about
    * an ordinary script's output changes.
    */
-  protected overloadSuffix(o: FnOverload): string {
+  protected overloadSuffix(o: FnOverload, withQualifiers = true): string {
     const types = o.types.map(t => (t ?? "any").replace(/[^A-Za-z0-9_]/g, "_")).join("_");
-    return `$${o.max}_${types}`;
+    // Declarations that differ only in a parameter's qualifier (`simple float x` / `float x`) are told apart
+    // by it: a const/simple parameter is `s`, anything else `u`.
+    const quals = withQualifiers && o.quals?.some(q => q === "const" || q === "simple")
+      ? `_q${o.quals.map(q => (q === "const" || q === "simple" ? "s" : "u")).join("")}` : "";
+    return `$${o.max}_${types}${quals}`;
+  }
+
+  /**
+   * Of declarations that differ only in parameter qualifiers, those a call's arguments select
+   * (TradingView, vprobe-open-2026-12 d8_*: a literal or `input.*` argument takes the `simple` overload, a
+   * series argument the unqualified one). `series[i]` says whether argument i (a method's receiver is 0) is
+   * a series. Returns the list unchanged where it cannot narrow it.
+   */
+  protected byQualifier<T extends { sig: FnOverload }>(list: T[], series: boolean[] | null): T[] {
+    if (!series || list.length < 2) return list;
+    const types = JSON.stringify(list[0].sig.types);
+    if (!list.every(c => JSON.stringify(c.sig.types) === types)) return list;
+    const simple = (q: string | null | undefined) => q === "const" || q === "simple";
+    let out = list;
+    for (let i = 0; i < series.length && i < list[0].sig.types.length; i++) {
+      if (new Set(out.map(c => simple(c.sig.quals?.[i]))).size < 2) continue;
+      const narrowed = out.filter(c => simple(c.sig.quals?.[i]) === !series[i]);
+      if (narrowed.length > 0) out = narrowed;
+    }
+    return out;
+  }
+
+  /**
+   * Is this argument a series? Follows a global's initialiser; a function parameter or a call to a user
+   * function counts as one (not known to be simple: a stated gap).
+   */
+  protected argIsSeries(node: any): boolean {
+    if (!node) return true;
+    if (exprIsSeries(node, this.scopes, seriesMutated(this.scopes))) return true;
+    let found = false;
+    const walk = (x: any): void => {
+      if (found || !x) return;
+      if (isRule(x, "IdContext") && this.scopes.functionScoped.has(String(x.getText()))) { found = true; return; }
+      if (isRule(x, "Fun_callContext") && this.userFunctions.has(String(x.id().getText()))) { found = true; return; }
+      const count = x.getChildCount?.() ?? 0;
+      for (let i = 0; i < count; i++) walk(x.getChild(i));
+    };
+    walk(node);
+    return found;
+  }
+
+  /** `argIsSeries` for a receiver written as a bare name: `si.ann()`. */
+  protected nameIsSeries(name: string): boolean {
+    if (this.scopes.functionScoped.has(name) || seriesMutated(this.scopes).has(name)) return true;
+    const init = this.scopes.inits.get(name);
+    return init == null ? true : this.argIsSeries(init);
+  }
+
+  /** Per-argument series flags of a call, the receiver first when there is one. */
+  protected argSeriesFlags(args: any | null, receiverSeries?: boolean): boolean[] {
+    const positional = args?.pos_args?.() ? this.positionalArgs(args.pos_args()) : [];
+    const flags = positional.map((p: any) => this.argIsSeries(p));
+    return receiverSeries === undefined ? flags : [receiverSeries, ...flags];
   }
 
   /** The definition currently being emitted, when its name is overloaded. */
@@ -1995,11 +2520,15 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     if (byArity.length === 1) return byArity[0].js;
 
     // Same arity: the argument types decide. Exact first, then `int` widened
-    // to `float`.
+    // to `float`. Declarations that differ only in a parameter's qualifier are told apart by the
+    // arguments' (a series argument takes the unqualified one).
     const argTypes = positional.map(p => this.argumentType(p));
+    const series = this.argSeriesFlags(args);
     for (const widen of [false, true]) {
       const hit = byArity.filter(c => argTypes.every((a, i) => this.fits(c.sig.types[i] ?? null, a, widen)));
       if (hit.length === 1) return hit[0].js;
+      const picked = this.byQualifier(hit, series);
+      if (picked.length === 1) return picked[0].js;
     }
 
     // The types are not all written down here — an argument returned by a
@@ -2013,6 +2542,8 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       }
     });
     if (live.length === 1) return live[0].js;
+    const pickedLive = this.byQualifier(live, series);
+    if (pickedLive.length === 1) return pickedLive[0].js;
     return this.funcName(pineName);
   }
 
@@ -2041,6 +2572,20 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
   protected override securityRestrictsMutableArgs(node: ParserRuleContext): boolean {
     const ctx = node as Fun_callContext;
     return ctx.id().getText() === "request.security_lower_tf";
+  }
+
+  /**
+   * Only the `expression` argument: a ':='-reassigned symbol or timeframe is fine.
+   * TradingView compiles `res := timeframe.period` then
+   * `request.security_lower_tf(syminfo.tickerid, res, close)` at v5 and v6
+   * (compile checks, prod-errors 2026-12).
+   */
+  protected override securityMutableArgScope(node: ParserRuleContext): ParseTree | null {
+    const args = (node as Fun_callContext).fun_actual_args();
+    const keyword = (args?.kw_args()?.kw_arg() ?? []).find(k => k.id().getText() === "expression");
+    if (keyword) return (keyword as any).arith_expr?.() ?? null;
+    const positional = args?.pos_args() ? this.positionalArgs(args.pos_args() as any) : [];
+    return positional[2] ?? null;
   }
 
   /**
@@ -2329,7 +2874,17 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     const receiver = this.receiverTypeOf(inner!);
     const sig = this.overloadOf(inner!);
     const key = `${name}/${receiver}/${this.overloadSuffix(sig)}`;
-    if (this.definedMethods.has(key)) {
+    // The same method declared twice with parameters that differ only in their
+    // qualifier (`simple string name` / `string name`): TradingView compiles it
+    // (jason5480/signal_datagram/5, imported by a user script, prod-errors
+    // 2026-12) and a call picks by its arguments' qualifiers (see `byQualifier`).
+    // Declarations with the same body are one method: either is the right one.
+    const bodyKey = `${name}/${receiver}/${this.overloadSuffix(sig, false)}`;
+    if (this.emittedBodyKeys.has(bodyKey) && this.definedMethodBodies.get(bodyKey) === this.methodBodyText(inner!)) return "";
+    // Defaults that differ make it a different method (unprobed): refused as before.
+    const defaults = JSON.stringify(((inner as any).fun_head?.()?.fun_param?.() ?? []).map((q: any) => q.arith_expr?.()?.getText() ?? null));
+    const defaultsDiffer = this.emittedDefaults.has(bodyKey) && this.emittedDefaults.get(bodyKey) !== defaults;
+    if (this.definedMethods.has(key) || defaultsDiffer) {
       throw this.err(
         ctx,
         `method '${name}' is already defined for a '${receiver}' receiver with these ` +
@@ -2338,6 +2893,8 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       );
     }
     this.definedMethods.add(key);
+    this.emittedBodyKeys.add(bodyKey);
+    if (!this.emittedDefaults.has(bodyKey)) this.emittedDefaults.set(bodyKey, defaults);
 
     // An overload set emits one JavaScript function per declaration, under a
     // name that carries the receiver type (and the signature, where one
@@ -2417,6 +2974,7 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
    */
   protected resolveOverload(
     name: string, receiverType: string | null, ctx: SourceLocated, argCount: number | null = null,
+    series: boolean[] | null = null,
   ): string | null {
     const sigs = this.methodSignatures.get(name) ?? [];
     // A receiver whose type is known and taken by none of the declarations
@@ -2466,6 +3024,8 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       const want = normaliseType(receiverType);
       const exact = fitting.filter(o => normaliseType(o.receiver) === want);
       if (exact.length === 1) return this.methodFunctionName(name, exact[0].receiver, exact[0].sig);
+      const byQual = this.byQualifier(exact, series);
+      if (byQual.length === 1) return this.methodFunctionName(name, byQual[0].receiver, byQual[0].sig);
       // "any 'int' can be automatically cast to 'float'"
       const widened = want === "int" ? fitting.filter(o => normaliseType(o.receiver) === "float") : [];
       if (exact.length === 0 && widened.length === 1) {
@@ -2484,6 +3044,8 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       }
     }
     if (fitting.length === 1) return this.methodFunctionName(name, fitting[0].receiver, fitting[0].sig);
+    const fittingByQual = this.byQualifier(fitting, series);
+    if (fittingByQual.length === 1) return this.methodFunctionName(name, fittingByQual[0].receiver, fittingByQual[0].sig);
 
     // At run time a whole-number float looks like an int — `close` of 11.0 is
     // `11` — so without a written type the `float` overload is the one taken
@@ -2533,6 +3095,9 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     finally { this.blockTypes.pop(); }
   }
 
+  /** Script-scope `array<T>` types settled by an initialiser, which the scope pass keeps as bare `array`. */
+  protected scriptCollections: Map<string, string> = new Map();
+
   /** Script-scope types settled by an initialiser, beyond the scope pass's. */
   protected scriptTypes: Map<string, string> = new Map();
 
@@ -2551,9 +3116,9 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
    * `array.new<T>(…)` and its `map`/`matrix` siblings, `xs.copy()`. Anything
    * else is unknown rather than guessed.
    */
-  protected typeOfInitialiser(expr: ParseTree | null): string | null {
+  protected typeOfInitialiser(expr: ParseTree | null, baseText?: string): string | null {
     if (!expr) return null;
-    const text = expr.getText();
+    const text = baseText ?? expr.getText();
     const ctor = /^((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)\.(?:new|copy)\(/.exec(text);
     if (ctor && this.userTypes.has(normaliseType(ctor[1]))) return ctor[1];
     if (ctor && /\./.test(ctor[1])) return ctor[1];
@@ -2569,6 +3134,14 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
       const element = first ? (this.typeOfInitialiser(first) ?? this.argumentType(first)) : null;
       if (element) return `array<${element}>`;
     }
+    // `xs.get(i)` of a typed array is its element type.
+    // The whole initialiser: `bands.get(i).values.copy()` is not an element of `bands`.
+    const got = /^([A-Za-z_]\w*)\.get\((?:[^()]|\([^()]*\))*\)$/.exec(text);
+    const elementOf = got && !this.isQualifierRoot(got[1]) ? /^array<(.+)>$/.exec(normaliseType(this.typeOfName(got[1]) === "array" ? this.scriptCollections.get(got[1]) ?? "" : this.typeOfName(got[1]) ?? "")) : null;
+    if (elementOf) return elementOf[1];
+    // `(p[1])` is `p`'s own type, one bar back.
+    const past = /^\(?([A-Za-z_]\w*)\[[^\[\]]*\]\)?(?:\.|$)/.exec(text);
+    if (past && this.typeOfName(past[1]) !== null) return this.typeOfName(past[1]);
     return numericTypeOf(text);
   }
 
@@ -2636,10 +3209,18 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
    * recorded for the method calls later in the same function body.
    */
   override visitVar_def(ctx: any): string {
+    // `const cu = 89`, `simple su = 89`, `series se = 89`: TradingView refuses a qualifier with no type (probes
+    // vprobe-plots-2026-12 intconst-b-v5/v6, vprobe-plots2-2026-12 ce/q5a..d, q6a..d; the v6 one marks the qualifier).
+    this.enforceQualifierHasType(ctx.type_qual?.(), ctx.field_type?.());
     if (this.localTypes.length === 0 && !this.scopes.staticTypes?.has(ctx.id().getText())) {
       // Script scope: what the scope pass could not settle, the initialiser may.
       const type = this.typeOfInitialiser(ctx.arith_expr?.() ?? null);
       if (type) this.scriptTypes.set(ctx.id().getText(), type);
+    }
+    // The scope pass knows `array`, not `array<P>`: kept for the element type of a `.get()`.
+    if (this.localTypes.length === 0) {
+      const type = this.typeOfInitialiser(ctx.arith_expr?.() ?? null);
+      if (type && /^array</.test(type)) this.scriptCollections.set(ctx.id().getText(), type);
     }
     if (this.blockTypes.length > 0) {
       const type = ctx.field_type?.()?.getText() ?? this.typeOfInitialiser(ctx.arith_expr?.() ?? null);
@@ -2673,6 +3254,7 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
   protected isDeadLocal(ctx: any): boolean {
     if (ctx.decl_mod?.()) return false;
     const content = ctx.parent;
+    if (isRule(content, "Global_stmt_contentContext")) return this.isDeadGlobal(ctx);
     if (!isRule(content, "Local_stmt_contentContext")) return false;
     const line = (content as any).parent;
     if (!isRule(line, "Local_stmt_multilineContext") || line.getChildCount() !== 1) return false;
@@ -2683,6 +3265,91 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     if (this.mentionsName(list, name, idNode)) return false;
     if (!this.valueDiscarded(content)) return false;
     return this.isPureRead(ctx.arith_expr());
+  }
+
+  private deadGlobalsFor: any = null;
+  private deadGlobals: Set<any> = new Set();
+
+  /**
+   * A script-scope `x = <field read>` that nothing reads is not evaluated either, and neither is a global read only by
+   * such definitions (`y = x + 1`, itself unused): a dead read of a field of an `na` object runs without RE10041
+   * (vprobe-open2 n3_deadread_v5/v6, n3_deadchain_v5/v6). Calls of any kind keep a global evaluated, and so does a
+   * definition that is neither a field read of a script object declared `= na` (the read that would raise) nor built on a dead one.
+   */
+  protected isDeadGlobal(ctx: any): boolean {
+    let top: any = ctx;
+    while (top.parent) top = top.parent;
+    if (this.deadGlobalsFor !== top) {
+      this.deadGlobalsFor = top;
+      this.deadGlobals = this.findDeadGlobals(top);
+    }
+    return this.deadGlobals.has(ctx);
+  }
+
+  private findDeadGlobals(top: any): Set<any> {
+    const candidates = new Map<any, string>();
+    const fieldReads = new Set<any>();
+    const globalNames = new Set<string>();
+    const mentions = new Map<string, any[]>();
+    const noCall = (n: any): boolean => {
+      if (isRule(n, "Fun_callContext") || isRule(n, "Call_suffixContext")) return false;
+      const count = n.getChildCount?.() ?? 0;
+      for (let i = 0; i < count; i++) if (!noCall(n.getChild(i))) return false;
+      return true;
+    };
+    const walk = (n: any): void => {
+      if (!n) return;
+      if (isRule(n, "IdContext")) {
+        const root = String(n.getText()).split(".")[0];
+        let list = mentions.get(root);
+        if (!list) mentions.set(root, list = []);
+        list.push(n);
+        return;
+      }
+      if (isRule(n, "Var_defContext") && isRule(n.parent, "Global_stmt_contentContext")) globalNames.add(n.id().getText());
+      if (isRule(n, "Var_defContext") && !n.decl_mod?.() && isRule(n.parent, "Global_stmt_contentContext")
+        && n.parent.parent?.global_stmt_content?.().length === 1
+        && this.isPureRead(n.arith_expr()) && noCall(n.arith_expr())) {
+        candidates.set(n, n.id().getText());
+      }
+      const count = n.getChildCount?.() ?? 0;
+      for (let i = 0; i < count; i++) walk(n.getChild(i));
+    };
+    walk(top);
+    for (const def of candidates.keys()) {
+      const stack: any[] = [def.arith_expr()];
+      while (stack.length) {
+        const n = stack.pop();
+        if (isRule(n, "IdContext")) {
+          const text = String(n.getText());
+          if (text.includes(".") && globalNames.has(text.split(".")[0]) && this.declaredNa(top, text.split(".")[0])) fieldReads.add(def);
+        } else for (let i = 0; i < (n.getChildCount?.() ?? 0); i++) stack.push(n.getChild(i));
+      }
+    }
+    const within = (node: any, def: any): boolean => {
+      for (let p = node; p; p = p.parent) if (p === def) return true;
+      return false;
+    };
+    // Eligible: a field read of an `= na` object, or built on an eligible definition.
+    const eligible = new Set<any>(fieldReads);
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const [def] of candidates) {
+        if (eligible.has(def)) continue;
+        const builtOn = [...eligible].some(e => (mentions.get(candidates.get(e)!) ?? []).some(m => within(m, def.arith_expr())));
+        if (builtOn) { eligible.add(def); changed = true; }
+      }
+    }
+    const dead = new Set<any>();
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const def of eligible) {
+        if (dead.has(def)) continue;
+        const reads = (mentions.get(candidates.get(def)!) ?? []).filter(m => m !== def.id());
+        if (reads.every(m => [...dead].some(d => within(m, d)))) { dead.add(def); changed = true; }
+      }
+    }
+    return dead;
   }
 
   /** Is `name` (or a field path rooted at it) written anywhere under `node`, bar `skip`? */
@@ -2752,6 +3419,19 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
 
   /** `name/receiverType` for every method ALREADY EMITTED — the duplicate check above. */
   private definedMethods: Set<string> = new Set();
+  /** `definedMethods` without the qualifiers: a declaration repeating one's parameters and body is the same method. */
+  private emittedBodyKeys: Set<string> = new Set();
+  private emittedDefaults: Map<string, string> = new Map();
+  /** Each method key's first body, as text: what a qualifier-only repeat is compared with. */
+  private definedMethodBodies: Map<string, string> = new Map();
+  private methodBodyText(inner: Fun_def_singlelineContext | Fun_def_multilineContext): string {
+    const body = ((inner as any).children ?? []).filter((c: any) => c !== inner.fun_head()).map((c: any) => c.getText()).join(" ");
+    // The head is compared too, minus type qualifiers, so a repeat whose parameter
+    // DEFAULTS differ is not merged (the second default would be dropped silently).
+    const leaves = (n: any): string[] => n.children?.length ? n.children.flatMap(leaves) : [n.getText()];
+    const head = leaves(inner.fun_head()).filter(t => !/^(series|simple|const|input)$/.test(t)).join(" ");
+    return `${head} | ${body}`;
+  }
 
   /**
    * `export` in front of a function, method or type.
@@ -2805,9 +3485,25 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     return ctx.fun_param().map((p) => p.id().getText());
   }
 
+  /** A typed parameter (`int a`, `simple int a`) is never const for the integer-division rule; an untyped one follows the call site. */
+  protected override paramSpecs(node: ParserRuleContext): Array<{ name: string; typed: boolean; init: any | null }> {
+    return (node as Fun_headContext).fun_param().map((p) => ({
+      name: p.id().getText(), typed: Boolean(p.type_qual() || p.field_type()), init: p.arith_expr() ?? null,
+    }));
+  }
+
+  /** A type qualifier without a type, in a declaration or a parameter. v5 quotes with ', v6 with ". */
+  protected enforceQualifierHasType(qualifier: any, type: any): void {
+    if (!qualifier || type) return;
+    const qq = this.version === 5 ? "'" : '"';
+    throw this.err(qualifier, `Cannot specify a type form ${qq}${qualifier.getText()}${qq} without also specifying the type.`);
+  }
+
   override visitFun_head(node: ParserRuleContext): string {
     const ctx = node as Fun_headContext;
     const params = ctx.fun_param();
+    // `f(simple a) =>`, `f(const a) =>`, `f(series a) =>` (vprobe-plots2-2026-12 ce/q5e..g, q6e..g).
+    for (const p of params) this.enforceQualifierHasType(p.type_qual(), p.field_type());
     if (params.length === 0) return "()";
 
     const emitted = params.map(p => {
@@ -2873,13 +3569,20 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     for (const [name, fields] of types) this.libraryTypeFields.set(`${path}::${name}`, fields);
     for (const name of methods) {
       this.libraryMethods.set(name, alias);
+      this.libraryMethodOwners.set(name, new Set([...(this.libraryMethodOwners.get(name) ?? []), alias]));
       this.libraryMethodSigs.set(name, [...(this.libraryMethodSigs.get(name) ?? []), ...(methodSigs.get(name) ?? [])]);
+      if (!this.libraryMethodSigsByOwner.has(alias)) this.libraryMethodSigsByOwner.set(alias, new Map());
+      this.libraryMethodSigsByOwner.get(alias)!.set(name, methodSigs.get(name) ?? []);
     }
     for (const [name, fields] of enums) this.libraryEnums.set(`${alias}.${name}`, fields);
 
+    // The library's top-level code runs with its drawings muted: TradingView shows nothing a library draws at its
+    // top level (vprobe-plots3-2026-12 libv5-v5/v6, N3); a drawing made inside an exported function still shows.
     return [
       `const ${this.libraryNamespace(alias)} = (() => {`,
+      `ctx.muteDrawings(1);`,
       js,
+      `ctx.muteDrawings(-1);`,
       `return { ${members.join(", ")} };`,
       `})();`,
     ].join("\n");
@@ -2911,11 +3614,14 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     parsed: ReturnType<typeof parseV5>;
     version: PineVersion;
   } {
+    // A v5 script may import a v6 library (probe vprobe-plots-2026-12 lib-v5b): it is read as the v6 it declares.
+    if (v6Libraries && detectVersion(source) === 6) return { parsed: v6Libraries.parse(source), version: 6 };
     return { parsed: parseV5(source), version: 5 };
   }
 
   /** The visitor a library parsed as `version` is compiled with. See parseLibrary. */
-  protected createLibraryVisitor(_version: PineVersion, options: V5Options): V5ToJsVisitor {
+  protected createLibraryVisitor(version: PineVersion, options: V5Options): V5ToJsVisitor {
+    if (version === 6 && v6Libraries) return v6Libraries.create(options);
     return new V5ToJsVisitor(options);
   }
 
@@ -3021,8 +3727,20 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     // A type and a function are emitted under different names (`$type_Pair`
     // versus `$fn_scaled`), and both carry the library's own name scope — which
     // this visitor does not have, so it cannot spell either of them.
-    const members = [...inner.exportedNames].map(name =>
-      `${JSON.stringify(name)}: ${inner.exportedMemberJs(name, types, enums)}`);
+    // A library of another version than this script runs under its own version's rules at run time.
+    const members = [...inner.exportedNames].map(name => {
+      const js = inner.exportedMemberJs(name, types, enums);
+      return `${JSON.stringify(name)}: ${version !== this.version ? `ctx.withLibraryVersion(${version}, ${js})` : js}`;
+    });
+    // A library may export a type and a function of one name (Trading-IQ/ICTlibrary: `type necessaryData` and
+    // `necessaryData(float atrTF)`, which TradingView runs). The name above is the type's; the function is
+    // reached by `alias.name(...)` through a key of its own (see `libraryFunctionKey`), or the call built the
+    // type and every field read na.
+    for (const name of inner.exportedNames) {
+      if (!types.has(name) || !inner.userFunctions.has(name)) continue;
+      const js = inner.funcName(name);
+      members.push(`${JSON.stringify(libraryFunctionKey(name))}: ${version !== this.version ? `ctx.withLibraryVersion(${version}, ${js})` : js}`);
+    }
 
     const methodSigs = new Map<string, Array<{ receiver: string; sig: FnOverload }>>();
     for (const name of methods) methodSigs.set(name, inner.methodSignatures.get(name) ?? []);
@@ -3069,7 +3787,9 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     // name before the `@`: an alias spelled like a namespace (`as ta`) that
     // exports `sma` would otherwise run the built-in `ta.sma` in its place.
     const callId = `"lib:${alias}.${member}${this.getLocId(ctx as SourceLocated)}"`;
-    const target = `${this.libraryNamespace(alias)}[${JSON.stringify(member)}]`;
+    // A call of a name that is also an exported type is the function of that name (see compileLibrary).
+    const key = this.libraryTypeFields.has(`${path}::${member}`) ? libraryFunctionKey(member) : member;
+    const target = `${this.libraryNamespace(alias)}[${JSON.stringify(key)}]`;
     return `ctx.call(${callId}, ${target}${args ? `, ${args}` : ""})`;
   }
 
@@ -3124,8 +3844,9 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     return super.visitContent(ctx);
   }
 
-  /** `arith_expr` gained `switch_expr` and `for_in_expr`; the base knows three. */
+  /** `arith_expr` gained `switch_expr`, `for_in_expr` and `while_expr`; the base knows three. */
   override visitArith_expr(ctx: any): string {
+    if (ctx.while_expr?.()) return this.visit(ctx.while_expr()!);
     if (ctx.switch_expr?.()) return this.visit(ctx.switch_expr()!);
     if (ctx.for_in_expr?.()) return this.visit(ctx.for_in_expr()!);
     return super.visitArith_expr(ctx);
@@ -3165,10 +3886,27 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
 
     const collection = this.visit(ctx.ternary_expr());
 
+    // The element type of a collection whose type is known (`for b in this.boxes` with `array<box> boxes`):
+    // a method called on the loop variable then resolves on it, not on a user method of the same name.
+    // `_box.delete()` inside `method delete(Wick this)` called the method itself on the box (RE10041 on
+    // TradingView-accepted code: Wick Fills, v6; probes _probes/r3a-2026-12/e6).
+    const loopTypes = new Map<string, string>();
+    const path = /^([A-Za-z_]\w*)((?:\.[A-Za-z_]\w*)*)$/.exec(ctx.ternary_expr().getText());
+    const collType = path ? this.typeOfPath(path[1], path[2].split(".").filter(Boolean)) : null;
+    const generic = collType ? /^(array|matrix)<(.+)>$|^map<([^,]+),\s*(.+)>$/.exec(normaliseType(collType)) : null;
+    if (generic) {
+      const value = generic[1] === "array" ? generic[2] : generic[1] === "matrix" ? `array<${generic[2]}>` : generic[4];
+      const valueName = (tuple ? tuple.id()[1] : ctx.id())?.getText();
+      if (valueName && value) loopTypes.set(valueName, value);
+      if (tuple && generic[3]) loopTypes.set(tuple.id()[0].getText(), generic[3]);
+      else if (tuple) loopTypes.set(tuple.id()[0].getText(), "int");
+    }
+
     this.loopDepth++;
     let rawBody: string;
-    try { rawBody = this.visit(ctx.stmts_block()); }
-    finally { this.loopDepth--; }
+    this.blockTypes.push(loopTypes);
+    try { this.markLoopValueIf(ctx.stmts_block()); rawBody = this.visit(ctx.stmts_block()); }
+    finally { this.loopDepth--; this.blockTypes.pop(); }
 
     this.anonCounter = this.anonCounter || 0;
     const id = this.anonCounter++;
@@ -3194,7 +3932,9 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
   // ── `while` ───────────────────────────────────────────────────────────────
 
   /**
-   * `while cond` + block. A STATEMENT: it evaluates to nothing.
+   * `while cond` + block. An expression like `for`: its value is the last
+   * statement of the last completed iteration (`break` / `continue` keep the
+   * previous one's), na if none.
    *
    * Emitted as a real JavaScript `while` rather than an IIFE, so `break` and
    * `continue` inside it are legal — the same reason `visitIf_expr` drops the
@@ -3209,15 +3949,12 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     const cond = this.visit(ctx.ternary_expr());
 
     this.loopDepth++;
-    const saved = this.suppressBlockReturn;
-    this.suppressBlockReturn = saved + 1;
-    let body: string;
-    try {
-      body = this.visit(ctx.stmts_block());
-    } finally {
-      this.suppressBlockReturn = saved;
-      this.loopDepth--;
-    }
+    let rawBody: string;
+    try { this.markLoopValueIf(ctx.stmts_block()); rawBody = this.visit(ctx.stmts_block()); }
+    finally { this.loopDepth--; }
+    this.anonCounter = this.anonCounter || 0;
+    const res = `_res${this.anonCounter++}`;
+    const body = this.captureLoopResult(rawBody, res);
 
     const guard = `_wg${this.anonCounter++}`;
     const message = JSON.stringify(
@@ -3229,12 +3966,13 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
     // rather than being spliced open. Splicing would mean string surgery on
     // emitted code to insert the guard, which is exactly the kind of thing that
     // breaks the moment a string literal in the body contains a brace.
+    // A `while` is an expression like `for`: its value is the last completed iteration's last statement.
     return (
-      `let ${guard} = 0;\n` +
+      `(() => {\nlet ${res} = NaN;\nlet ${guard} = 0;\n` +
       `while (ctx.truthy(${cond})) {\n` +
       `  if (++${guard} > ${WHILE_ITERATION_LIMIT}) throw new Error(${message});\n` +
-      `  ${this.catchLoopSignals(body)}\n` +
-      `}`
+      `  ${body}\n` +
+      `}\nreturn ${res};\n})()`
     );
   }
 
@@ -3354,7 +4092,12 @@ export class V5ToJsVisitor extends V4ToJsVisitor {
    * What a switch evaluates to when no arm matches. `na` at v5; a seam for the
    * same reason as `ifFallthrough` in the v1 base.
    */
-  protected switchFallthrough(_ctx: Switch_exprContext): string {
+  protected switchFallthrough(ctx: Switch_exprContext): string {
+    // A string-valued `switch` that matches no arm is the empty string, as an `if` is (see `ifFallthrough`).
+    for (const arm of ctx.switch_body().switch_case()) {
+      const tail = this.caseTail(arm);
+      if (tail) return this.isStringLiteral(tail) ? '""' : "NaN";
+    }
     return "NaN";
   }
 

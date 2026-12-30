@@ -43,6 +43,6 @@ describe("v6 x == na", () => {
   it("is still refused at compile time", () => {
     const r = run(6);
     expect(r.errors.length).toBe(1);
-    expect(r.errors[0].message).toMatch(/cannot compare to 'na' with '==' or '!='/);
+    expect(r.errors[0].message).toMatch(/Cannot compare a value to "na" directly. Use the "na\(\)" function instead.\(CE10187\)/);
   });
 });

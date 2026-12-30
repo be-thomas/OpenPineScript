@@ -267,6 +267,14 @@ export const V4_ONLY_NAMES: readonly string[] = [
     // Probed on TradingView at v4 only (a chart run of
     // `array.size(str.split("a,b,c", ","))` plots 3); v1-v3 stay refused.
     "str.split",
+
+    // TradingView ran //@version=4 scripts using each of these (errors stream, 2026-12):
+    //   str.format             5b4181b715, ca8e503306, b220e6e990
+    //   tickerid(..., adjustment.splits)   4da14d069f, 9ceef74621, 0d160cd0d9
+    //   tonumber(timeframe.period)          a1aa446c81, 70107af107, 2c606af78c, 06079b8e9a
+    "str.format", "str.length",
+    "adjustment.none", "adjustment.splits", "adjustment.dividends",
+    "tonumber",
 ];
 
 export const V4_RENAMES: readonly RenameSpec[] = [
@@ -310,6 +318,8 @@ export const V4_REMOVED: readonly string[] = (() => {
 
   // `heikenashi`, the older spelling of `heikinashi`, is known only at v1 (chart.ts).
   removed.add("heikenashi");
+  // v1-v3's flat `isdwm` (chart.ts); v4 spells it `timeframe.isdwm`.
+  removed.add("isdwm");
   return [...removed];
 })();
 

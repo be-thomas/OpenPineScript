@@ -119,7 +119,7 @@ const TICKER: RenameSpec[] = [
 ];
 
 /** Strings. The rest of `str.*` is new at v5 and lives in ./str.ts. */
-const STR: RenameSpec[] = [{ to: "str.tostring", from: "tostring" }];
+const STR: RenameSpec[] = [{ to: "str.tostring", from: "tostring" }, { to: "str.tonumber", from: "tonumber" }];
 
 /**
  * Namespaces that exist ONLY from v5, and are therefore removed from the v1–v4
@@ -191,6 +191,8 @@ export const V5_ONLY_NAMES: readonly string[] = [
     //   "Returns `true` on the first bar of a new `timeframe` ..."    June 2022
     //   "Returns the array's first element" / "... last element"       Jan 2023
     "timeframe.in_seconds", "timeframe.from_seconds", "timeframe.change",
+    // Probe c10_v4: v4 says "Undeclared identifier 'strategy.account_currency'".
+    "strategy.account_currency",
     "array.first", "array.last", "array.binary_search",
     // v5 built-ins this engine lacked until v6 needed them; their behaviour
     // is pinned against TradingView by conformance/common/v5_gaps_golden.test.ts.
@@ -198,6 +200,8 @@ export const V5_ONLY_NAMES: readonly string[] = [
     // Probed on TradingView at v5 and v6 only; v4 is unprobed, so it stays refused
     // (array.percentrank: v4 is a TradingView compile error too).
     "array.some", "array.every", "array.abs", "array.percentrank",
+    // Probed at v5 and v6 (_probes/r3a-2026-12/e1 g-std); v4 unprobed, so refused.
+    "array.standardize",
 
     // `text` is a v4 namespace for its five alignments; wrapping is a property
     // of a BOX's text, which arrived with box text in June 2022.
@@ -206,9 +210,27 @@ export const V5_ONLY_NAMES: readonly string[] = [
     // Strategy built-ins added after v4: the liquidation price arrived with
     // margin in v5, and trade comments in 2023.
     "strategy.margin_liquidation_price", "strategy.closedtrades.exit_comment",
-    "strategy.max_drawdown", "strategy.max_drawdown_percent", "strategy.max_runup",
+    "strategy.max_drawdown_percent", "strategy.max_runup",
     "strategy.max_runup_percent", "strategy.convert_to_symbol", "strategy.convert_to_account",
     "strategy.default_entry_qty",
+
+    // The per-trade accessors: v4 has only the two counters `strategy.closedtrades` and
+    // `strategy.opentrades`. TradingView v4 refuses `strategy.closedtrades.profit(0)`,
+    // `strategy.opentrades.size(0)` and `strategy.closedtrades.entry_price(0)` with
+    // "Could not find function or function reference" (vprobe-drawings-2026-12 b4-out/01, 02).
+    "strategy.closedtrades.entry_price", "strategy.closedtrades.exit_price",
+    "strategy.closedtrades.entry_id", "strategy.closedtrades.exit_id",
+    "strategy.closedtrades.entry_comment", "strategy.closedtrades.commission",
+    "strategy.closedtrades.entry_bar_index", "strategy.closedtrades.exit_bar_index",
+    "strategy.closedtrades.entry_time", "strategy.closedtrades.exit_time",
+    "strategy.closedtrades.profit", "strategy.closedtrades.profit_percent", "strategy.closedtrades.size",
+    "strategy.closedtrades.max_drawdown", "strategy.closedtrades.max_runup",
+    "strategy.closedtrades.max_drawdown_percent", "strategy.closedtrades.max_runup_percent",
+    "strategy.opentrades.entry_price", "strategy.opentrades.entry_bar_index",
+    "strategy.opentrades.entry_id", "strategy.opentrades.entry_time", "strategy.opentrades.entry_comment",
+    "strategy.opentrades.profit", "strategy.opentrades.profit_percent", "strategy.opentrades.size",
+    "strategy.opentrades.commission", "strategy.opentrades.max_drawdown", "strategy.opentrades.max_runup",
+    "strategy.opentrades.max_drawdown_percent", "strategy.opentrades.max_runup_percent",
 
     // Drawing, array, symbol and ticker members added through v5's life.
     "table.all", "table.set_border_color", "table.set_border_width",
@@ -285,7 +307,7 @@ export const V5_RENAMES: readonly RenameSpec[] = [
  * V5_ONLY_NAMES above.
  */
 const V5_DROPPED: readonly string[] = [
-    "iff", "input.integer", "input.resolution",
+    "iff", "input.integer", "input.resolution", "offset",
     // v4-only spellings added by value (see LABEL_STYLES in ./renames.ts); not
     // probed at v5, so they stay as they were: refused.
     "label.style_labelup", "label.style_labeldown",
@@ -358,10 +380,25 @@ export const V5_POSITIONAL: Readonly<Record<string, readonly string[]>> = {
     "plotchar": ["series", "title", "char", "location", "color", "offset", "text",
                  "textcolor", "editable", "size", "show_last", "display", "format",
                  "precision", "force_overlay"],
+    // `plotarrow` likewise: v5's fifth positional argument is `offset`.
+    "plotarrow": ["series", "title", "colorup", "colordown", "offset", "minheight", "maxheight", "editable",
+                  "show_last", "display", "format", "precision", "force_overlay"],
     "strategy.exit": ["id", "from_entry", "qty", "qty_percent", "profit", "limit", "loss",
                       "stop", "trail_price", "trail_points", "trail_offset", "oca_name",
                       "comment", "comment_profit", "comment_loss", "comment_trailing",
                       "when", "alert_message"],
+    // `when` comes first before v6: TradingView v4 and v5 (_probes/r3s-2026-12/cab), `strategy.close_all(true, "EXP")`
+    // closes with the exit signal "EXP", and `strategy.close_all(false, "NEVER")` on every bar closes nothing.
+    "strategy.close_all": ["when", "comment", "alert_message", "immediately", "disable_alert"],
+};
+
+/**
+ * The same for v1 to v4. `strategy.close_all(when, comment, alert_message)` at v4 (_probes/r3s-2026-12/cab t_v4, as v5
+ * above); v2 and v3 take `when` alone (`strategy.close_all(true, "EXP")` does not compile there), so a single positional
+ * argument is `when` there too. The engine bound it to `comment` and closed on every bar.
+ */
+export const V4_POSITIONAL: Readonly<Record<string, readonly string[]>> = {
+    "strategy.close_all": ["when", "comment", "alert_message"],
 };
 
 /**
@@ -378,4 +415,25 @@ export const V5_POSITIONAL: Readonly<Record<string, readonly string[]>> = {
 export const V4_RENAMED_PARAMS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     "strategy.entry": { long: "direction" },
     "strategy.order": { long: "dir" },
+    // v4 `crossover(x, y)`; v5 renamed them `source1`, `source2` (v5 `ta.crossover(source1 = out2,
+    // source2 = out1)` dropped both and never traded).
+    "cross": { x: "source1", y: "source2" },
+    "crossover": { x: "source1", y: "source2" },
+    "crossunder": { x: "source1", y: "source2" },
 };
+
+/**
+ * Keyword names of the maths functions, by the name a script writes, mapped to the engine's parameter (the shared
+ * signature keeps v4's `x`, `y`). Read by Context.call when binding keywords. TradingView probes fx1-2026-12/e6:
+ * v5 and v6 compile `math.abs(number =)`, `math.round(number =, precision =)`, `math.pow(base =, exponent =)`,
+ * `math.sin(angle =)` and refuse `math.abs(x =)`; v4 runs `abs(x =)`, `round(x =)`, `sqrt(x =)` and
+ * `pow(base =, exponent =)` and refuses `pow(y =)`. Before this every such keyword was dropped and the call was na:
+ * `math.max(math.round(number = d), 1)` handed `math.sum` a length of na.
+ */
+const NUMBER = { number: "x" }, ANGLE = { angle: "x" };
+export const V5_KEYWORD_PARAMS: Readonly<Record<string, Readonly<Record<string, string>>>> = Object.fromEntries([
+    ...["abs", "ceil", "exp", "floor", "log", "log10", "round", "sign", "sqrt"].map((f) => [f, NUMBER]),
+    ...["acos", "asin", "atan", "cos", "sin", "tan"].map((f) => [f, ANGLE]),
+    ["pow", { base: "x", exponent: "y" }],
+].flatMap(([f, m]) => [[f, m], [`math.${f}`, m]]));
+export const POW_KEYWORD_PARAMS: Readonly<Record<string, string>> = { base: "x", exponent: "y" };

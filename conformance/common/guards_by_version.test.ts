@@ -90,7 +90,7 @@ const RULES: Rule[] = [
     // bar; v6 refuses it at compile time (dev-docs/tv-parity/_probes/corpus98/
     // p8_v{1..6}_eq_na, 2026-11-14).
     expected: { 1: "accept", 2: "accept", 3: "accept", 4: "accept", 5: "accept", 6: "guard" },
-    because: /compare to 'na'/,
+    because: /Cannot compare a value to "na" directly/,
   },
   {
     name: "na(x) function",

@@ -2,6 +2,7 @@
  * runtime/v1/stdlib/core.ts
  * Core functions for Pine Script v2 (Strict Compliance)
  */
+import { jcos, jexp, jlog, jlog10, jpow, jsin, jtan } from "./jmath";
 
 // Helper: Auto-unwrap Series objects if they are passed directly to global functions
 function val(x: any): any {
@@ -20,16 +21,25 @@ function val(x: any): any {
 // na(x): Returns true if x is NaN or infinite (number) or null/undefined (string/bool).
 // Division by zero keeps its IEEE result (close / 0.0 is Infinity, 0.0 / 0.0 is NaN) and na()
 // is true for both (TradingView probe v2: na(close / 0.0), na(0.0 / 0.0), na(1 / 0) all true).
-export function na(x: any): boolean {
+function isNaValue(x: any): boolean {
     const v = val(x);
-    return v === null || v === undefined || (typeof v === 'number' && !Number.isFinite(v));
+    // The empty string IS the na string: `na("")` is true at v4, v5 and v6 (TradingView probes
+    // _probes/trades-2026-12/numna-v4-out, numna-v5-out, strna-v6b-out).
+    return v === null || v === undefined || (typeof v === 'number' && !Number.isFinite(v)) || v === '';
+}
+
+// na(x) as the script calls it: also true for the id of a drawing that is gone, deleted by the
+// script or by the cap (see Context.isGoneDrawingId). `ctx` is the running script's context.
+export function na(ctx: { isGoneDrawingId?(v: unknown): boolean } | undefined, x: any): boolean {
+    if (isNaValue(x)) return true;
+    return ctx?.isGoneDrawingId?.(val(x)) === true;
 }
 
 // nz(x, y): Returns x if valid, otherwise y (default 0). Whatever na() calls na is replaced,
 // ±Infinity included (TradingView probe pr33-review/na-inf, v5 and v6: for x = close / 0,
 // na(x) is true and nz(x, -1) is -1).
 export function nz(x: any, y?: any): any {
-    if (na(x)) return y !== undefined ? val(y) : 0;
+    if (isNaValue(x)) return y !== undefined ? val(y) : 0;
     return val(x);
 }
 
@@ -81,7 +91,11 @@ const asNumber = (x: any): number => Number(val(x));
 export function safe_add(a: any, b: any): number | string {
     const x = val(a);
     const y = val(b);
-    if (typeof x === "string" || typeof y === "string") return String(x) + String(y);
+    if (typeof x === "string" || typeof y === "string") {
+        // `na` beside a string is the empty string (TradingView v4-v6: `na + "a"` is "a").
+        const na = (z: any): boolean => typeof z !== "string" && (z === undefined || z === null || (typeof z === "number" && Number.isNaN(z)));
+        return (na(x) ? "" : String(x)) + (na(y) ? "" : String(y));
+    }
     return Number(x) + Number(y);
 }
 
@@ -137,6 +151,8 @@ export function safe_eq(a: any, b: any): boolean {
         const d = x - y;
         return d <= FLOAT_TOLERANCE && d >= -FLOAT_TOLERANCE;
     }
+    if (typeof x === "string" && y !== y) return x === "";
+    if (typeof y === "string" && x !== x) return y === "";
     return x == y;
 }
 
@@ -161,6 +177,8 @@ export function safe_ne(a: any, b: any): boolean {
         if (d !== d) return false;
         return !(d <= FLOAT_TOLERANCE && d >= -FLOAT_TOLERANCE);
     }
+    if (typeof x === "string" && y !== y) return x !== "";
+    if (typeof y === "string" && x !== x) return y !== "";
     return x != y;
 }
 
@@ -222,6 +240,12 @@ export function safe_eq_na(a: any, b: any): boolean | number {
         const d = x - y;
         return d !== d ? NaN : d <= FLOAT_TOLERANCE && d >= -FLOAT_TOLERANCE;
     }
+    // A STRING na is the empty string, v4 and v5: `s == na`, `array.get(strs, i) == na`, `"" == na`
+    // and `na("")` are all true, `"x" == na` false (TradingView probes
+    // _probes/trades-2026-12/strna-v4-out, numna-v4-out, numna-v5-out). 50e65b1b finds a free slot
+    // with `array.get(ids, i) == na` and never traded while it read false.
+    if (typeof x === "string" && y !== y) return x === "";
+    if (typeof y === "string" && x !== x) return y === "";
     if (x !== x || y !== y) return NaN;   // an na bool against a bool
     return x == y;
 }
@@ -236,6 +260,8 @@ export function safe_ne_na(a: any, b: any): boolean | number {
         const d = x - y;
         return d !== d ? NaN : !(d <= FLOAT_TOLERANCE && d >= -FLOAT_TOLERANCE);
     }
+    if (typeof x === "string" && y !== y) return x !== "";
+    if (typeof y === "string" && x !== x) return y !== "";
     if (x !== x || y !== y) return NaN;
     return x != y;
 }
@@ -306,11 +332,11 @@ export function ceil(x: any): number {
 }
 
 export function cos(x: any): number {
-    return Math.cos(val(x));
+    return jcos(val(x));
 }
 
 export function exp(x: any): number {
-    return Math.exp(val(x));
+    return jexp(val(x));
 }
 
 export function floor(x: any): number {
@@ -318,11 +344,11 @@ export function floor(x: any): number {
 }
 
 export function log(x: any): number {
-    return Math.log(val(x));
+    return jlog(val(x));
 }
 
 export function log10(x: any): number {
-    return Math.log10(val(x));
+    return jlog10(val(x));
 }
 
 export function max(...args: any[]): number {
@@ -334,43 +360,37 @@ export function min(...args: any[]): number {
 }
 
 export function pow(x: any, y: any): number {
-    return Math.pow(val(x), val(y));
+    return jpow(val(x), val(y));
 }
 
 /**
  * `round(x)`, and from v5 `math.round(number, precision)`.
  *
- * Half rounds AWAY from zero, and `precision` rounds to that many decimals as
- * the number is WRITTEN: TradingView's log gives math.round(-2.5) = -3 and
+ * Half rounds AWAY from zero: TradingView's log gives math.round(-2.5) = -3 and
  * math.round(1.005, 2) = 1.01 (conformance/v6/golden/harness_v6_language).
  * JavaScript's Math.round gives -2, and 1.005 * 100 is 100.49999999999999 in
- * binary, so both need doing here. Shifting by exponent notation —
- * Number("1.005e2") is exactly 100.5 — moves the decimal point in the decimal
- * representation instead of multiplying in binary.
+ * binary, so both need doing here (see the digits rule below).
  */
 export function round(x: any, precision?: any): number {
     const n = Number(val(x));
     if (!Number.isFinite(n)) return n;
     const p = precision === undefined || precision === null ? 0 : Math.trunc(Number(val(precision)));
     if (!(p > 0)) return Math.sign(n) * Math.round(Math.abs(n));
-    // With digits, the shifted value is first taken to 10 decimals, so a value within ~1e-10 below a half
-    // rounds up: math.round(272.3649999999999, 2) = 272.37 and math.round(2.6749999999999, 2) = 2.68
-    // (r7_round_cutoff probes: x*10^p 1e-11 below .5 rounds up, 1e-10 below rounds down, for p = 1..4).
-    // Without digits there is no such snap: math.round(0.49999999999999989) = 0.
-    const shifted = Number(decimalShift(Math.abs(n), p).toFixed(10));
-    return Math.sign(n) * decimalShift(Math.round(shifted), -p);
-}
-
-/**
- * `x * 10^by`, done on the decimal digits rather than in binary. Appending
- * `e<by>` to `String(x)` broke once String(x) was itself in exponent form:
- * 0.0000001 is "1e-7", and "1e-7e2" is NaN. toExponential always gives
- * "<mantissa>e<exponent>", so the exponent can be adjusted as a number.
- */
-function decimalShift(x: number, by: number): number {
-    if (x === 0) return 0;
-    const [mantissa, exponent] = x.toExponential().split("e");
-    return Number(`${mantissa}e${Number(exponent) + by}`);
+    // With digits, TradingView shifts only the FRACTION of |x| (|x| - floor(|x|), exact in binary) by 10^p and
+    // rounds it up when it is within 1e-10 below a half. Shifting the whole value lost the binary deficit
+    // of a large x: 43661.8975 is 43661.89749999999912... and 43661.8975 * 1000 is exactly 43661897.5 in binary,
+    // yet TradingView gives math.round(43661.8975, 3) = 43661.897; likewise 76521.025 -> 76521.02, while
+    // 45317.835 (8.7e-11 below in x*100) -> 45317.84 and 1.005 -> 1.01 (r7_round_cutoff/2 and
+    // _probes/r2d-2026-12 round-v5/v6). Without digits there is no such snap: math.round(0.49999999999999989) = 0.
+    const a = Math.abs(n), whole = Math.floor(a);
+    const scale = Math.pow(10, p), fracShifted = (a - whole) * scale, fracInt = Math.floor(fracShifted);
+    const up = fracShifted - fracInt >= 0.5 - 1e-10 ? 1 : 0;
+    // Past 2^52 the shifted value has no fraction left to round: the number is already that precise.
+    if (whole * scale >= 4503599627370496) return n;
+    // The rounded integer is divided by 1 / 10^-p, as TradingView does (probes v4-v6, 2026-12). That divisor is
+    // 99999.99999999999 at p = 5 (and off at 9 and 15), so math.round(0.0001406, 5) is 0.00014000000000000001,
+    // one ulp above 0.00014, while math.round(0.31, 1) is exactly 0.3 and math.round(0.1536, 3) exactly 0.154.
+    return Math.sign(n) * (whole * scale + fracInt + up) / (1 / Math.pow(10, -p));
 }
 
 export function sign(x: any): number {
@@ -380,7 +400,7 @@ export function sign(x: any): number {
 }
 
 export function sin(x: any): number {
-    return Math.sin(val(x));
+    return jsin(val(x));
 }
 
 export function sqrt(x: any): number {
@@ -388,12 +408,32 @@ export function sqrt(x: any): number {
 }
 
 export function tan(x: any): number {
-    return Math.tan(val(x));
+    return jtan(val(x));
 }
 
+/**
+ * `math.avg` / `avg`: TradingView sums the arguments in order with classic Kahan compensation,
+ * then divides by their count, in every version v1-v6 (probes _probes/alpha-2026-12 p3, p4:
+ * avg(1, 1e100, 1, -1e100) = 0 where Neumaier gives 0.5; avg(1e16, 1, 1, 1, -1e16) = 0.8 where
+ * a plain sum gives 0 and Neumaier 0.6; 1372 bars of 11-term sums bit-identical). A plain sum
+ * left the mean 1 ulp off on some bars, enough to flip a color.from_gradient alpha 255 -> 254.
+ */
 export function avg(...args: any[]): number {
-    const vals = args.map(val);
-    return vals.reduce((a, b) => a + b, 0) / vals.length;
+    let s = 0, c = 0, plain = 0;
+    for (const a of args) {
+        const v = val(a);
+        plain += v;
+        const y = v - c;
+        const t = s + y;
+        c = (t - s) - y;
+        s = t;
+    }
+    // An infinite argument, or a sum past the largest double, makes the correction inf - inf = NaN: the plain
+    // sum's infinity is the result then (as Java's compensated sums do). TradingView v1 to v6
+    // (_probes/r2rev-2026-12/i5b): avg(inf, 1), avg(1, inf, 2) and avg(inf, inf) are +inf, avg(-inf, 1) is -inf,
+    // avg(close * 1e307, close * 1e307) is +inf; avg(inf, -inf) is na.
+    if (Number.isNaN(s) && !Number.isFinite(plain) && !Number.isNaN(plain)) s = plain;
+    return s / args.length;
 }
 
 // --- Standard Pine Palette (Material Design-ish) ---

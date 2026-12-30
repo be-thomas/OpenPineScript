@@ -86,14 +86,14 @@ describe("a fractional array index is floored", () => {
       .toThrow(/Index 3 is out of bounds, array size is 1\./);
   });
 
-  it("na as an index gives na for get (TradingView capture 2026-11-21), and is refused by set", () => {
+  it("na as an index gives na for get (TradingView capture 2026-11-21), and set does nothing (errors stream 2026-12)", () => {
     expect(() => build(HEAD + "xs = array.from(1.0)\nx = array.get(xs, na)\n").exec()).not.toThrow();
-    expect(() => build(HEAD + "xs = array.from(1.0)\narray.set(xs, na, 1.0)\n").exec())
-      .toThrow(/out of bounds/);
+    expect(() => build(HEAD + "xs = array.from(1.0)\narray.set(xs, na, 1.0)\n").exec()).not.toThrow();
   });
 
   it("an na ARRAY names itself in the diagnostic", () => {
-    expect(() => build(HEAD + "array<int> a = na\narray.push(a, 1)\n").exec())
+    // Read afterwards: a push onto an na array that nothing reads is dropped (push_onto_unread_na_array_tv).
+    expect(() => build(HEAD + "array<int> a = na\narray.push(a, 1)\nplot(array.size(a))\n").exec())
       .toThrow(/expected an array, got na/);
   });
 });

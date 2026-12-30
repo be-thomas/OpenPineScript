@@ -3,7 +3,8 @@
  * Every behaviour below was read off TradingView captures of whole-history strategy runs on BINANCE:BTCUSDT 1h
  * (trade lists from 2026-01-01 and the Strategy report); the data here is synthetic.
  *
- * - ta.sum / v2 `sum` is na while an `na` is in its window and recovers once it leaves (CMOav-style
+ * - ta.sum / v2 `sum` is na while an `na` is in its window and recovers once it leaves (v1-v3 only; v4+ leave
+ *   the na out of the window, see tests/common/na_window_tv.test.ts) (CMOav-style
  *   `sum(close - close[1], n)` scripts entered 200 bars late; with `na` counted as 0 the first trade of a
  *   VHF strategy came an hour early).
  * - The `tr` variable is ta.tr(false): na on the first bar (ADX strategies at v2-v5 traded a bar early).
@@ -49,10 +50,12 @@ describe("warm-up of windowed functions over a source with a leading na", () => 
     for (let i = 5; i < 80; i++) expect(s[i]).toBeCloseTo(m.slice(i - 4, i + 1).reduce((a, b) => a + b, 0), 9);
   });
 
-  it("an na in the middle of the source blanks only the bars whose window holds it", () => {
-    const r = run(`//@version=5\nindicator("t")\nx = bar_index == 20 ? na : 1.0\nplot(math.sum(x, 3), title="s")`);
+  it("an na in the middle of the source is left out of the window", () => {
+    // TradingView plots (probes plots-2026-12/nawin-v4/v5/v6, nalead-v5): math.sum(x, 3) sums the last 3 non-na
+    // values, and on the na bar returns the window as it stands.
+    const r = run(`//@version=5\nindicator("t")\nx = bar_index == 20 ? na : bar_index\nplot(math.sum(x, 3), title="s")`);
     const s = series(r, "s");
-    expect([s[19], s[20], s[21], s[22], s[23]]).toEqual([3, NaN, NaN, NaN, 3]);
+    expect([s[19], s[20], s[21], s[22], s[23]]).toEqual([54, 54, 58, 62, 66]);
   });
 
   it("the tr variable is na on the first bar; ta.tr(true) is high - low there", () => {

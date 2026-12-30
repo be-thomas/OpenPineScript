@@ -9,6 +9,10 @@
  *   - `$` in a name
  *   - a script with no `//@version` line whose body is newer than v1
  *   - a file that ends in the middle of a statement (a truncated paste)
+ *   - a divider line (`=======`) written without `//`
+ *   - a function declared inside a block, and a block whose body is not indented
+ *   - text pasted from a chat or web page: `@version=6` without `//`, HTML
+ *     escapes (`&lt;`), a Markdown fence (```), a `;` between statements
  *
  * The parser's own text is kept in `original`; `line` and `column` are never
  * touched. The visitor's errors get the same treatment for the one case that
@@ -21,6 +25,8 @@ export interface ParseErrorContext {
   noVersionLine: boolean;
   /** True when the body parses as v5 or v6, evaluated only if asked. */
   parsesAsNewer: () => boolean;
+  /** The Pine version being parsed, when it changes the wording. */
+  version?: number;
 }
 
 /** Offset of a 1-based line and 0-based column, or -1 past the end. */
@@ -70,7 +76,84 @@ export function explainParseErrors(
             message: `\`$\` can't be used in a name (line ${e.line}).` };
         }
       }
+      if (i === 0) {
+        const lineText = source.split(/\r?\n/)[e.line - 1] ?? "";
+        const at = offsetOf(source, e.line, e.column);
+        const said = (message: string, tv: string): ParserError => ({ ...e, original: `${m} — TradingView: ${tv}`, message });
+        // Prod-errors 2026-12: pasted from a chat or a web page.
+        if (text === "@" && /^\s*\/?@version\s*=/.test(lineText)) {
+          return said(`The version line must start with two slashes: write \`//${lineText.trim().replace(/^\/?/, "")}\` (line ${e.line}).`,
+            "no viable alternative at character '@'");
+        }
+        if (text === "&" && at >= 0 && /^&(lt|gt|amp|quot|#39);/.test(source.slice(at))) {
+          return said(`Line ${e.line} has \`${/^&\w+;|^&#39;/.exec(source.slice(at))![0]}\`, an HTML escape left from copying a web page. ` +
+            "Replace `&lt;` with `<`, `&gt;` with `>`, `&amp;` with `&` and `&quot;` with `\"` throughout.",
+            "no viable alternative at character '&'");
+        }
+        if (text === "`" && /^\s*```/.test(lineText)) {
+          return said(`Line ${e.line} is a Markdown code fence (three backticks), not Pine code: delete it.`,
+            "no viable alternative at character '`'");
+        }
+        if (text === ";") {
+          return said(`Pine has no \`;\`: put each statement on its own line (line ${e.line}).`,
+            "no viable alternative at character ';'");
+        }
+      }
       return e;
+    }
+    // Two block-shape mistakes (prod-errors 2026-12, six user scripts;
+    // TradingView: "Syntax error at input …" / "Mismatched input …" there).
+    if (i === 0) {
+      const lines = source.split(/\r?\n/);
+      const lineText = lines[e.line - 1] ?? "";
+      // v4 has no parameter types or qualifiers: TradingView reports the second word of the first such parameter
+      // (`f(float a)` and `f(simple a)` at 'a', `f(series float a)` at 'float'; vprobe-plots3-2026-12 ce/a4_param_*).
+      if (ctx.version === 4) {
+        const head = /^\s*[A-Za-z_]\w*\s*\(([^()]*)\)\s*=>/.exec(lineText);
+        const typed = head?.[1].split(",").map(p => p.trim().split(/\s+/)).find(w => w.length > 1 && /^[A-Za-z_]\w*$/.test(w[1]));
+        if (typed) {
+          return { ...e, original: `${m} — TradingView: Syntax error at input '${typed[1]}'.`,
+            message: `Syntax error at input '${typed[1]}'.` };
+        }
+      }
+      const indent = (t: string) => /^[ \t]*/.exec(t)![0].replace(/\t/g, "    ").length;
+      // A function declared inside a block: Pine allows them at the top level only.
+      const fn = /^[ \t]+(?:method\s+)?([A-Za-z_]\w*)\s*\([^()]*\)\s*=>/.exec(lineText);
+      // Not a `switch` arm (`na(src) => 1`) or a call to a built-in: look back for
+      // the nearest non-blank line with less indentation.
+      let inSwitch = false;
+      for (let k = e.line - 2; fn && k >= 0; k--) {
+        if (/^\s*(\/\/.*)?$/.test(lines[k]) || indent(lines[k]) >= indent(lineText)) continue;
+        inSwitch = /\bswitch\b/.test(lines[k].replace(/\/\/.*$/, ""));
+        break;
+      }
+      if (fn && !inSwitch && !/^(if|for|while|switch|else|na|nz|fixnan|int|float|bool|string|color)$/.test(fn[1])) {
+        return { ...e, original: `${m} — TradingView: Syntax error at input`,
+          message: `\`${fn[1]}(…) =>\` on line ${e.line} is declared inside a block. Functions can only be ` +
+            `declared at the top level: move it out, with no indentation, above where it is used.` };
+      }
+      // A block header whose next code line is not indented under it.
+      const header = /^\s*(if\b|else\b|for\b|while\b|switch\b|type\s+\w+\s*$|(?:method\s+)?[A-Za-z_]\w*\s*\([^()]*\)\s*=>\s*$)/.test(lineText.replace(/\/\/.*$/, ""));
+      if (header) {
+        let n = e.line;
+        while (n < lines.length && /^\s*(\/\/.*)?$/.test(lines[n])) n++;
+        if (n < lines.length && indent(lines[n]) <= indent(lineText)) {
+          return { ...e, original: `${m} — TradingView: Mismatched input`,
+            message: `The lines under line ${e.line} (\`${lineText.trim().slice(0, 40)}\`) must be indented ` +
+              `(4 spaces or a tab more than it); line ${n + 1} is not.` };
+        }
+      }
+    }
+    // A divider line with no `//`: `=======` (five user scripts, prod-errors
+    // 2026-12; TradingView: "Syntax error at input 'new line'" at that line).
+    if (i === 0) {
+      const lineText = source.split(/\r?\n/)[e.line - 1] ?? "";
+      const divider = /^\s*([=\-*#~_<>+])\1{2,}\s*$/.exec(lineText);
+      if (divider) {
+        return { ...e, original: `${m} — TradingView: Syntax error at input 'new line'`,
+          message: `Line ${e.line} is \`${lineText.trim().slice(0, 20)}\`, which is not Pine code. ` +
+            `If it is meant as a divider, start it with \`//\` to make it a comment.` };
+      }
     }
     // Only the first error can be the cause; later ones at the end are what
     // an earlier mistake leaves behind.

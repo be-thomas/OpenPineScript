@@ -157,3 +157,76 @@ describe("a file that ends mid-statement", () => {
     }
   });
 });
+
+// A divider line written without `//`. TradingView (compile checks 2026-12-13,
+// v5 and v6): "Syntax error at input 'new line'" on line 4. Five user scripts
+// failed this way with "mismatched input '==' expecting {…}".
+describe.each([5, 6])("a `=======` divider line, v%i", v => {
+  const e = first(`//@version=${v}\nindicator("x")\nlen = input.int(14, "Length")\n=======\nplot(ta.sma(close, len))\n`);
+  it("names the line and says to make it a comment", () => {
+    expect(e.message).toBe("Line 4 is `=======`, which is not Pine code. If it is meant as a divider, start it with `//` to make it a comment.");
+    expect(e).toMatchObject({ phase: "parse", line: 4 });
+    expect(e.detail).toMatch(/^mismatched input '=='/);
+  });
+  it("a commented divider is fine", () => {
+    expect(compile(`//@version=${v}\nindicator("x")\n// =======\nplot(close)\n`).errors).toEqual([]);
+  });
+});
+
+// Text pasted from a chat or a web page (prod-errors 2026-12, 9 user scripts).
+// TradingView rejects each at the same character (v6 compile checks 2026-12-13:
+// "no viable alternative at character …" at 3:18, 4:1 and 6:11; `@version=6`
+// without `//` is not even read as v5/v6 there).
+describe("pasted text", () => {
+  it("@version without //", () => {
+    const e = first('@version=6\nindicator("x")\nplot(close)\n');
+    expect(e.message).toMatch(/^The version line must start with two slashes: write `\/\/@version=6` \(line 1\)\./);
+    expect(e).toMatchObject({ phase: "parse", line: 1 });
+  });
+  it("HTML escapes", () => {
+    const e = first('//@version=6\nindicator("x")\nvar a = array.new&lt;float&gt;()\nplot(close)\n');
+    expect(e.message).toBe("Line 3 has `&lt;`, an HTML escape left from copying a web page. " +
+      "Replace `&lt;` with `<`, `&gt;` with `>`, `&amp;` with `&` and `&quot;` with `\"` throughout.");
+    expect(e).toMatchObject({ line: 3, col: 17 });
+  });
+  it("a Markdown fence", () => {
+    const e = first('//@version=6\nindicator("x")\nplot(close)\n```\n');
+    expect(e.message).toBe("Line 4 is a Markdown code fence (three backticks), not Pine code: delete it.");
+  });
+  it("a ; between statements", () => {
+    const e = first('//@version=6\nindicator("x")\nvar float a = 0\nvar float b = 0\nif close > open\n    a := 1; b := 2\nplot(a + b)\n');
+    expect(e.message).toBe("Pine has no `;`: put each statement on its own line (line 6).");
+    expect(e).toMatchObject({ line: 6, col: 10 });
+  });
+  it("an & that is not an escape is left alone", () => {
+    expect(first('//@version=6\nindicator("x")\nplot(close & 1)\n').message).toMatch(/^token recognition error at: '&'/);
+  });
+});
+
+// Block shape (prod-errors 2026-12, six user scripts). TradingView rejects each
+// (v6 compile checks 2026-12-13): a function inside an `if` at 4:10 ("Syntax
+// error at input"); an unindented `if` body at 5:1 and function body at 4:1
+// ("Mismatched input"). The message names the line to change.
+describe("block shape", () => {
+  it("a function declared inside a block", () => {
+    const e = first('//@version=6\nindicator("x")\nif barstate.islast\n    f(x) => x * 2\n    label.new(bar_index, high, str.tostring(f(close)))\nplot(close)\n');
+    expect(e.message).toBe("`f(…) =>` on line 4 is declared inside a block. Functions can only be declared at the top level: move it out, with no indentation, above where it is used.");
+    expect(e.line).toBe(4);
+  });
+  it("a switch arm whose condition is a call is not a nested function", () => {
+    const e = first('//@version=6\nindicator("x")\nsrc = close\nx = switch\n    na(src) => 1)\n    => 2\nplot(x)\n');
+    expect(e.message).not.toMatch(/declared inside a block/);
+  });
+  it("a function inside an if block keeps the nested-function message", () => {
+    const e = first('//@version=6\nindicator("x")\nif barstate.islast\n    g(x) => x * 2\nplot(close)\n');
+    expect(e.message).toMatch(/`g\(…\) =>` on line 4 is declared inside a block/);
+  });
+  it("an if whose body is not indented", () => {
+    const e = first('//@version=6\nindicator("x")\nvar float h = na\nif close > open\nh := high\nplot(h)\n');
+    expect(e.message).toBe("The lines under line 4 (`if close > open`) must be indented (4 spaces or a tab more than it); line 5 is not.");
+  });
+  it("a function whose body is not indented", () => {
+    const e = first('//@version=6\nindicator("x")\nclamp(float x, float lo, float hi) =>\nmath.max(lo, math.min(hi, x))\nplot(clamp(close, 0, 100))\n');
+    expect(e.message).toMatch(/^The lines under line 3 \(`clamp\(float x, float lo, float hi\) =>`\) must be indented .* line 4 is not\.$/);
+  });
+});

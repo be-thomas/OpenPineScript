@@ -201,10 +201,10 @@ describe("the March-2020 ta batch", () => {
     return ctx.vars.get("opsv2_" + name)?.valueOf();
   }
 
-  it("bbw is the band span over the basis", () => {
+  it("bbw is the band span over the basis, in percent (TradingView probe fx1-2026-12/mvB)", () => {
     const w = settled("w = ta.bbw(close, 20, 2)\n", "w");
     const manual = settled(
-      "b = ta.sma(close, 20)\nd = ta.stdev(close, 20)\nw = 2 * 2 * d / b\n", "w");
+      "b = ta.sma(close, 20)\nd = ta.stdev(close, 20)\nw = 2 * 2 * d / b * 100\n", "w");
     expect(w).toBeCloseTo(manual, 12);
   });
 

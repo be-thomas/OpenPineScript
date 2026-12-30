@@ -31,6 +31,10 @@ export function isnew(ctx: Context): boolean {
  * @getter
  */
 export function islast(ctx: Context): boolean {
+    // A requested context's bar that holds the chart's last bar, as TradingView evaluates its series to the end
+    // (probe _probes/r3a-2026-12/batch11 e6-s-bslast v6: request.security("240", barstate.islast ? 1 : ...,
+    // lookahead_on) is 1 on every chart bar of the last 4h bar).
+    if (ctx.securityTail) return ctx.is_last || ctx.time === ctx.securityTail.last;
     return ctx.onLastBar;
 }
 
@@ -100,6 +104,9 @@ export function isconfirmed(ctx: Context): boolean {
  */
 export function islastconfirmedhistory(ctx: Context): boolean {
     if (ctx.is_realtime) return false;
+    // In a requested context, the bar before the one holding the realtime chart bar (e6-s-bslast: 2 on the chart
+    // bars of the 4h bar before the last; the chart's own timeframe, the bar before the live one).
+    if (ctx.securityTail) return ctx.time === ctx.securityTail.confirmed;
 
     // No realtime tail — the market is closed, and the dataset's last bar IS
     // the last confirmed one. `is_last` says so on its own.

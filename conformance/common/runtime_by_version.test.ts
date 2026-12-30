@@ -161,7 +161,8 @@ describe("a strategy's starting capital at every version", () => {
 
 describe("market orders fill at the next bar's open at every version", () => {
   const probe: Probe = {
-    v1to3: 'strategy("s")\nif n == 1\n    strategy.entry("L", strategy.long, 1)\nz = strategy.position_size\ne = strategy.equity\n',
+    // v1 has no `if` (TradingView refuses it), so the order is gated with `when`.
+    v1to3: 'strategy("s")\nstrategy.entry("L", strategy.long, 1, when = n == 1)\nz = strategy.position_size\ne = strategy.equity\n',
     v4:    'strategy("s")\nif bar_index == 1\n    strategy.entry("L", strategy.long, 1)\nz = strategy.position_size\ne = strategy.equity\n',
     v5:    'strategy("s")\nif bar_index == 1\n    strategy.entry("L", strategy.long, 1)\nz = strategy.position_size\ne = strategy.equity\n',
   };

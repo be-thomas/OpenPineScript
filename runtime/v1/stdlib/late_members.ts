@@ -23,6 +23,7 @@
  */
 import { Context } from "../context";
 import { val } from "../../../utils/v2/common";
+import { parseTickerId, buildTickerId, modifyTickerId } from "../tickerId";
 
 /** @returns {const float} */
 export const math = {
@@ -133,6 +134,50 @@ export const ta = {
   },
 
   /**
+   * `ta.rci(source, length)`: the Rank Correlation Index — Spearman's rank
+   * correlation between the last `length` values of `source` and their bar
+   * order, scaled to -100..100. Newest bar = time rank 1, highest value = price
+   * rank 1; equal values share their average rank. na until `length` values
+   * exist, or when any of them is na.
+   *
+   * @returns {series float}
+   */
+  rci: (ctx: Context, source: any, length: any): number => {
+    const v = Number(val(source));
+    const n = Math.floor(Number(val(length)));
+    const st = ctx.getPersistentState<{ buf: number[]; ring?: number[]; ringLen?: number; last?: number }>(() => ({ buf: [] }));
+    // The window is linreg's: a ring of length+1 slots indexed by bar, zero-filled, written only by a call, so a
+    // call made on some bars only reads 0 or a value from length+1 bars before for the bars it skipped; it has a
+    // value from bar `length` on (TradingView probes r3h2-2026-12 c2 xA/xB/xD: rci(close, 5) first called on the
+    // last bars is 70.71 = the correlation with four zeros).
+    const R = n + 1, cur = ctx.currentBarIndex;
+    if (!(n >= 2)) return NaN;
+    if (st.ringLen !== R) { st.ring = new Array<number>(R).fill(0); st.ringLen = R; }
+    st.ring![cur % R] = v;
+    if (cur < n) return NaN;   // na until bar `length` (c7 yE/yF: rci(close, 5) on every bar is na on bar 4)
+    st.buf = [];
+    for (let i = 0; i < n; i++) st.buf.push(st.ring![(cur - n + 1 + i) % R]);
+    if (st.buf.some(x => Number.isNaN(x))) return NaN;
+    // Pearson's correlation of the time ranks (newest = 1) and the average-tied
+    // price ranks (highest = 1). Without ties it is the textbook 1 - 6Σd²/(n³-n);
+    // with ties TradingView's values are this one (parity capture 1d63a9b6:
+    // equal closes at bars 88-96 give -77.8119…, not the textbook -77.2727).
+    const t: number[] = [], r: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const x = st.buf[i];
+      let greater = 0, equal = 0;
+      for (let j = 0; j < n; j++) { if (st.buf[j] > x) greater++; else if (st.buf[j] === x) equal++; }
+      r.push(greater + (equal + 1) / 2);
+      t.push(n - i);
+    }
+    const mt = t.reduce((a, b) => a + b, 0) / n, mr = r.reduce((a, b) => a + b, 0) / n;
+    let cov = 0, vt = 0, vr = 0;
+    for (let i = 0; i < n; i++) { cov += (t[i] - mt) * (r[i] - mr); vt += (t[i] - mt) ** 2; vr += (r[i] - mr) ** 2; }
+    if (vr === 0) return NaN;
+    return (cov / n) / (Math.sqrt(vt / n) * Math.sqrt(vr / n)) * 100;
+  },
+
+  /**
    * The highest value `source` has held since the script began.
    *
    * `na` is SKIPPED rather than compared. A single absent bar would otherwise
@@ -185,7 +230,8 @@ export const ticker = {
    */
   standard: (symbol: any = undefined): string => {
     const id = String(val(symbol) ?? "");
-    return id.replace(/^(heikinashi|renko|linebreak|kagi|pointfigure|range):/i, "");
+    const p = parseTickerId(id);
+    return p.prefix === "" ? id : buildTickerId(p.symbol, p.mods);
   },
 
   /**
@@ -196,22 +242,18 @@ export const ticker = {
    * two requests then agree: comparing a symbol against an index is only
    * meaningful if both are asked for on the same terms.
    *
-   * The modifiers are the query string `ticker.modify` writes, so inheriting
-   * them is copying that half of the id onto a different symbol.
+   * Inheriting them is copying the modifiers `ticker.modify` wrote (see ../tickerId.ts)
+   * onto a different symbol.
    */
   inherit: (tickerid: any, from_tickerid: any): string => {
-    const target = String(val(tickerid) ?? "");
-    const source = String(val(from_tickerid) ?? "");
-    const at = source.indexOf("?");
-    const symbol = target.indexOf("?") === -1 ? target : target.slice(0, target.indexOf("?"));
-    return at === -1 ? symbol : symbol + source.slice(at);
+    const target = parseTickerId(String(val(tickerid) ?? ""));
+    const source = parseTickerId(String(val(from_tickerid) ?? ""));
+    return buildTickerId(target.symbol, source.mods, target.prefix);
   },
 
-  modify: (tickerid: any, session?: any, adjustment?: any, ..._rest: any[]): string => {
-    const symbol = String(val(tickerid) ?? "");
-    const parts: string[] = [];
-    if (session != null) parts.push(`session=${String(val(session))}`);
-    if (adjustment != null) parts.push(`adjustment=${String(val(adjustment))}`);
-    return parts.length ? `${symbol}?${parts.join("&")}` : symbol;
-  },
+  modify: (tickerid: any, session?: any, adjustment?: any, backadjustment?: any, settlement_as_close?: any, ..._rest: any[]): string =>
+    modifyTickerId(String(val(tickerid) ?? ""), {
+      session: val(session), adjustment: val(adjustment),
+      backadjustment: val(backadjustment), settlement_as_close: val(settlement_as_close),
+    }),
 };

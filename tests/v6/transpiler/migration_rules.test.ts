@@ -23,19 +23,20 @@ interface Row {
 }
 
 const REJECTED: Row[] = [
-  { section: "Explicit bool casting — ternary", source: "x = bar_index ? 1 : 2\n", because: /cannot use 'int' as a condition/ },
+  { section: "Explicit bool casting — ternary", source: "x = bar_index ? 1 : 2\n", because: /"expr0"="bar_index"\. An argument of "series int" type was used but a "const bool"  is expected\.\(CE10123\)/ },
   { section: "Explicit bool casting — if", source: "x = 0\nif bar_index\n    x := 1\n", because: /cannot use 'int' as a condition/ },
   { section: "Explicit bool casting — and", source: "x = close > open and volume\n", because: /cannot use 'float' as a condition/ },
   { section: "Explicit bool casting — not", source: "x = not close\n", because: /cannot use 'float' as a condition/ },
   { section: "Explicit bool casting — while", source: "i = 3\nwhile i\n    i := i - 1\n", because: /cannot use 'int' as a condition/ },
   { section: "Explicit bool casting — declared float", source: "float r = 1.0\nx = r ? 1 : 0\n", because: /cannot use 'float' as a condition/ },
-  { section: "Booleans cannot be na — declaration", source: "bool b = na\n", because: /a 'bool' cannot be 'na'/ },
-  { section: "Booleans cannot be na — na()", source: "b = close > open\nx = na(b)\n", because: /'na\(\)' does not accept a 'bool'/ },
-  { section: "Booleans cannot be na — nz()", source: "x = nz(close > open)\n", because: /'nz\(\)' does not accept a 'bool'/ },
+  { section: "Booleans cannot be na — declaration", source: "bool b = na\n", because: /Cannot assign a value of the "simple na" type to the "b" variable\. The variable is declared with the "const bool" type\./ },
+  { section: "Booleans cannot be na — na()", source: "b = close > open\nx = na(b)\n", because: /Cannot call "na" with argument "x"="b"\. .*"simple float"  is expected/ },
+  { section: "Booleans cannot be na — nz()", source: "x = nz(close > open)\n", because: /Cannot call "nz" with argument "source"="call "operator >" \(series bool\)"\. .*"simple int"  is expected/ },
   { section: "Unique parameters cannot be na", source: "plot(close, style = na)\n", because: /'style' cannot be 'na'/ },
   { section: "Unique type needs else", source: "s = if close > open\n    plot.style_line\nplot(close, style = s)\n", because: /has no 'else'/ },
   { section: "Unique type needs default", source: "i = 1\ns = switch i\n    1 => plot.style_line\nplot(close, style = s)\n", because: /has no default arm/ },
-  { section: "Mutable variables are always series", source: "var len = 1\nlen := len + 1\nx = ta.ema(close, len)\n", because: /'len' is reassigned with ':='.*"simple int"/ },
+  // "Mutable variables are always series" is no longer v6-only: TradingView applies the qualifier from v2 and refuses a
+  // reassignment under a series condition at every version (tests/common/parity_errors_cd_versions_2026_12.test.ts).
   { section: "No history for literal values — number", source: "x = 6[1]\n", because: /'\[\]' on the literal '6'/ },
   { section: "No history for literal values — string", source: 'x = "text"[20]\n', because: /'\[\]' on the literal/ },
   { section: "History of UDT fields", source: "type P\n    float v\np = P.new(close)\nx = p.v[1]\n", because: /cannot use '\[\]' on the field 'p\.v'/ },
@@ -144,8 +145,11 @@ describe("v6 run-time behaviour the emitter decides", () => {
   });
 
   it("(obj[n]).field reads the field of a past object", () => {
-    const src = "type P\n    float v\np = P.new(bar_index * 10)\nx = (p[1]).v\n";
+    // Guarded: TradingView raises RE10041 on bar 0 for an unguarded `(p[1]).v` (b9_histobj_v6, vprobe-open-2026-12).
+    const src = "type P\n    float v\np = P.new(bar_index * 10)\nx = na(p[1]) ? na : (p[1]).v\n";
     expect(series(ind(6) + src, "x", 3).slice(1)).toEqual([0, 10]);
+    expect(() => series(ind(6) + "type P\n    float v\np = P.new(bar_index * 10)\nx = (p[1]).v\n", "x", 3))
+      .toThrow(/Cannot access the 'P\.v' field of an undefined object/);
   });
 });
 

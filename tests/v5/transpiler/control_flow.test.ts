@@ -94,9 +94,8 @@ describe("while", () => {
     expect(() => exec()).toThrow(/while loop at @L\d+:C\d+ exceeded \d+ iterations/);
   });
 
-  it("is not an expression — `x = while …` does not parse", () => {
-    expect(() => compileScript(HEAD + "x = while close > open\n    1\n"))
-      .toThrow(/parsing failed/);
+  it("is an expression — `x = while …` parses (TradingView v5, v6: probes vprobe-trades2-2026-12/loops/*_whileasg)", () => {
+    expect(() => compileScript(HEAD + "x = while close > open\n    1\n")).not.toThrow();
   });
 
   it("v4 has no `while` at all — a SYNTAX error, not a guard", () => {

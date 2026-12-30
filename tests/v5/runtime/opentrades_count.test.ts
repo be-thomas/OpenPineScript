@@ -49,8 +49,9 @@ describe.each([5, 6])("strategy.opentrades at v%i", (version) => {
     expect([2, 3, 4, 5].map((b) => at("pos", b))).toEqual([0, 1, 2, 3]);
     expect([at("p0", 5), at("p1", 5), at("p2", 5)]).toEqual([103, 104, 105]);
     expect([at("s0", 5), at("s1", 5), at("s2", 5)]).toEqual([1, 1, 1]);
-    // past the end of the list is na, never the last trade
-    expect(at("s2", 4)).toBeNull();
+    // past the end of the list is 0 for size (TradingView probe _probes/trades-2026-12/otsize-v6: size(-1), size(1),
+    // size(5) and every index while flat are 0, not na), never the last trade; the price stays na
+    expect(at("s2", 4)).toBe(0);
     expect(at("p1", 3)).toBeNull();
   });
 
@@ -65,7 +66,7 @@ describe.each([5, 6])("strategy.opentrades at v%i", (version) => {
     expect(at("n", 6)).toBe(3);
     expect(at("n", 8)).toBe(2);
     expect(at("pos", 8)).toBe(1.5);
-    expect([at("s0", 8), at("s1", 8), at("s2", 8)]).toEqual([0.5, 1, null]);
+    expect([at("s0", 8), at("s1", 8), at("s2", 8)]).toEqual([0.5, 1, 0]);
     expect([at("p0", 8), at("p1", 8)]).toEqual([104, 105]);
   });
 
@@ -73,7 +74,7 @@ describe.each([5, 6])("strategy.opentrades at v%i", (version) => {
     const { at } = run(probe(version, 'if bar_index == 6\n    strategy.close_all()'));
     expect(at("n", 8)).toBe(0);
     expect(at("pos", 8)).toBe(0);
-    expect(at("s0", 8)).toBeNull();
+    expect(at("s0", 8)).toBe(0);
   });
 });
 

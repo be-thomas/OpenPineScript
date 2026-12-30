@@ -100,13 +100,14 @@ if bar_index == 2
     // The short stop 104 is reached on the way down (a fifth of the way along). The long stop-limit (stop
     // 110, limit 112) only triggers on the way up, two thirds of the way along; its limit alone (a buy limit,
     // touched at the open) would have put it first. So the short fills first, at 104, and the long order then
-    // fills against that short: placed while flat, it nets, closing the 1 short and not reversing. It fills
-    // as a limit at the open's side of 112, i.e. at 105, the engine's rule for a limit the open has passed.
+    // fills against that short: placed while flat, it nets, closing the 1 short and not reversing. Its limit
+    // is looked for only from the trigger on, where 110 is already inside it, so it fills at 110
+    // (TradingView, _probes/r4e2-2026-12/stoplim, tests/common/stoplimit_trigger_then_limit_tv.test.ts).
     const r = run(version, `if bar_index == 1
     strategy.entry("L", strategy.long, qty = 1, stop = 110, limit = 112)
     strategy.entry("S", strategy.short, qty = 1, stop = 104)
 `, [flat, flat, [105, 115, 100, 110], [110, 111, 109, 110]]);
-    expect(r.trades).toEqual([[104, 105, 1]]);
+    expect(r.trades).toEqual([[104, 110, 1]]);
     expect(r.pos).toBe(0);
   });
 });
