@@ -35,6 +35,7 @@
 import { Context } from "../context";
 import { val } from "../../../utils/v2/common";
 import { specSeconds, periodEnd } from "../timeframes";
+import { toInternalTickerId } from "../tickerId";
 
 /** One `security_lower_tf` call site's state: see `getHtfState`. */
 interface LtfState {
@@ -209,7 +210,7 @@ export const request = {
         if (typeof expression !== "function") return [];
 
         // An empty symbol is the chart's own, as for request.security (stdlib/mtf.ts).
-        const symbolName = String(val(symbol) ?? "") || String(ctx.symbol);
+        const symbolName = toInternalTickerId(String(val(symbol) ?? "")) || String(ctx.symbol);
         // "" is the chart's own timeframe, as for `request.security`.
         const requested = String(val(timeframe) ?? "");
         const tfName = requested === "" ? String(ctx.resolution) : requested;
@@ -219,12 +220,19 @@ export const request = {
         // learned — nothing else states it, and `security` faces the same problem
         // through `tupleArityFromArgument` at compile time.
         const key = `${ctx.currentCallKey()}|ltf|${symbolName}@${tfName}`;
-        // The expression is evaluated in place on each intrabar, never by running the
-        // whole script in the lower-timeframe context (Context.runInContext) as
-        // request.security does for an expression that reads the script's state: no
-        // TradingView probe covers state read through a lower-timeframe request, and the
-        // run would cost one script execution per intrabar (up to LTF_MAX_INTRABARS).
-        // Met while the script runs in a requested context, it is requested from there.
+        ctx.countUniqueRequest(`ltf|${symbolName}@${tfName}|${String(expression).replace(/@L\d+:C\d+/g, "")}`);
+        // An expression that reads the script's state (`ctx.inContext`), such as a global defined by another
+        // request, is evaluated by running the script in the lower-timeframe context for each intrabar
+        // (Context.runInContext), as request.security does: TradingView probe r3m-2026-12/J (BINANCE:BTCUSDT 1h,
+        // v5 and v6), `x = request.security(syminfo.tickerid, "5", ta.rsi(close, 14))` then
+        // request.security_lower_tf(syminfo.tickerid, "5", x) holds each intrabar's own RSI, as
+        // request.security_lower_tf(syminfo.tickerid, "5", ta.rsi(close, 14)) does, not the chart's x repeated;
+        // probe r3m-2026-12/O (v5 and v6): a function returning a `var` counter counts the intrabars.
+        // That run meets this call: it answers with the expression's value there. Any other request met while
+        // the script runs in a requested context is requested from there.
+        const own = ctx.contextRunSite(key, expression);
+        if (own) return Array.isArray(own.value) ? own.value.map((v: any) => [v]) : [own.value];
+        const site = (expression as any).__inContext === true ? { key, path: ctx.currentCallKey() } : undefined;
         const shape = ctx.getHtfState<{ arity: number }>(`${key}|shape`, () => {
             const probe = expression();
             return { arity: Array.isArray(probe) ? probe.length : -1 };
@@ -262,10 +270,11 @@ export const request = {
         if (!st.begun) st.done = firstBar();
         const open = ctx.time;
         // The chart bar runs from its open to the next bar's open.
-        const close = periodEnd(open, String(ctx.resolution));
+        const clock = ctx.runsAroundTheClock();
+        const close = periodEnd(open, String(ctx.resolution), clock);
         const end = Number.isFinite(close) ? close : open + have * 1000;
         const live = ctx.is_realtime;
-        const ltfEnd = (b: any): number => { const e = periodEnd(b.time, tfName); return Number.isFinite(e) ? e : b.time + want * 1000; };
+        const ltfEnd = (b: any): number => { const e = periodEnd(b.time, tfName, clock); return Number.isFinite(e) ? e : b.time + want * 1000; };
 
         // Intrabars the host supplied after this site last ran: more of the same
         // series is picked up where evaluation stopped, but a different series
@@ -288,7 +297,7 @@ export const request = {
                 st.begun = true;
                 // Every bar is evaluated, in order, so the expression's own history
                 // is complete; only those inside this chart bar are returned.
-                const v = ctx.evalSecurityBar(st.sub, data[j], expression);
+                const v = ctx.evalSecurityBar(st.sub, data[j], expression, false, site);
                 if (ltfEnd(data[j]) <= from) continue;
                 if (arity < 0) out.push(v);
                 else for (let k = 0; k < arity; k++) out[k].push(Array.isArray(v) ? v[k] : NaN);
@@ -309,7 +318,7 @@ export const request = {
                 // point before this bar's first intrabar.
                 while (st.done + 1 < data.length && ltfEnd(data[st.done + 1]) <= open) {
                     st.begun = true;
-                    ctx.evalSecurityBar(st.sub, data[++st.done], expression);
+                    ctx.evalSecurityBar(st.sub, data[++st.done], expression, false, site);
                 }
                 st.cp = st.sub.checkpoint();
                 st.cpDone = st.done;
@@ -332,6 +341,20 @@ export const request = {
         // have arrived. Always a copy: the script owns what it is returned and may
         // change it.
         if (st.barTime === open && st.len === data.length) return copyOut(st.out, arity);
+
+        // The live bar's load pass reads as history, but the ticks after it re-run the same bar: take the live
+        // path's rollback point before its first intrabar, or the next tick found them consumed and returned an
+        // empty array (ab15f0e7, footprint boxes on the live bar).
+        if (ctx.load_pass && st.cpBar !== open) {
+            while (st.done + 1 < data.length && ltfEnd(data[st.done + 1]) <= open) {
+                st.begun = true;
+                ctx.evalSecurityBar(st.sub, data[++st.done], expression, false, site);
+            }
+            st.cp = st.sub.checkpoint();
+            st.cpDone = st.done;
+            st.cpBar = open;
+            st.sig = undefined;
+        }
 
         // Intrabars found already for this chart bar stay; new ones are added.
         const out = st.barTime === open ? st.out : empty();

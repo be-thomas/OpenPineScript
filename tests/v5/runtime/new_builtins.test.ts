@@ -316,7 +316,8 @@ describe("ticker.modify and ticker.inherit", () => {
   it("modify carries the settings on the id", () => {
     const id = read('x = ticker.modify("NASDAQ:AAPL", session.extended)');
     expect(String(id)).toContain("NASDAQ:AAPL");
-    expect(String(id)).toContain("session=");
+    // TradingView prints the modifiers as sorted-key JSON (vprobe-drawings-2026-12 tk_v5, tk_v6).
+    expect(String(id)).toBe('={"session":"extended","symbol":"NASDAQ:AAPL"}');
   });
 
   it("inherit puts another id's settings onto this symbol", () => {
@@ -324,8 +325,7 @@ describe("ticker.modify and ticker.inherit", () => {
       'from = ticker.modify("NASDAQ:AAPL", session.extended)\n' +
       'x = ticker.inherit("NASDAQ:MSFT", from)\n';
     const id = String(read(src));
-    expect(id.startsWith("NASDAQ:MSFT")).toBe(true);
-    expect(id).toContain("session=");
+    expect(id).toBe('={"session":"extended","symbol":"NASDAQ:MSFT"}');
   });
 });
 

@@ -108,11 +108,20 @@ export interface IndentOptions {
    * column-0 `)` at v6 (run 75178dcf), so only v6 leaves it off.
    */
   readonly columnZeroEndsCall?: boolean;
+  /**
+   * A comma that ends a line outside ( ) and [ ], with the next code line at the
+   * same or a shallower indent, ends the statement: TradingView ignores it.
+   * v3/v4 (errors stream 2026-12): `K111 = #111111 , K555 = #555555 ,` then comment
+   * lines then `rmi(a, b) =>` (435dedbe55, 66d6a50551, 63b7f72091), and
+   * `bool use_x = true,` before a function definition (ffc02820e2, 05234aec91).
+   */
+  readonly trailingCommaEndsLine?: boolean;
 }
 
 export function IndentTokenSource<TBase extends GeneratedLexerCtor>(Base: TBase, options: IndentOptions = {}) {
   const STRICT = options.strictContinuation === true;
   const COL0_ENDS_CALL = options.columnZeroEndsCall === true;
+  const TRAILING_COMMA_ENDS = options.trailingCommaEndsLine === true;
   // Resolved once per version, from that version's own generated lexer.
   const T = Base as unknown as IndentTokenIds;
 
@@ -142,6 +151,8 @@ export function IndentTokenSource<TBase extends GeneratedLexerCtor>(Base: TBase,
     public indentUnit: number | null = null;
     /** Inside ( ) or [ ], newlines are plain whitespace. */
     public parenLevel: number = 0;
+    /** Raw tokens read ahead of time (a trailing comma's lookahead). */
+    public rawQueue: Token[] = [];
     /** Position of each open ( or [, innermost last, for the column-0 error. */
     public openBrackets: { line: number; column: number }[] = [];
     /** Type of the last real (non-virtual) token, for continuation detection. */
@@ -188,7 +199,22 @@ export function IndentTokenSource<TBase extends GeneratedLexerCtor>(Base: TBase,
         return this.pendingTokens.shift()!;
       }
 
-      const t = super.nextToken();
+      const t = this.rawQueue.length ? this.rawQueue.shift()! : super.nextToken();
+
+      if (TRAILING_COMMA_ENDS && t.type === (Base as any).COMMA && this.parenLevel === 0) {
+        // Look past blank and comment-only lines to the next line with code.
+        // The LBEG of a blank or comment-only line is dropped here, not queued:
+        // the checks it would meet later peek at the stream's CURRENT position,
+        // which by then is past that line.
+        let next: Token;
+        do {
+          next = super.nextToken();
+          if (next.type === T.LBEG && this.lbegIsBlankOrComment()) continue;
+          this.rawQueue.push(next);
+        } while (next.type !== Token.EOF && (next.channel !== Token.DEFAULT_CHANNEL
+                 || (next.type === T.LBEG && this.lbegIsBlankOrComment())));
+        if (next.type === T.LBEG && this.lbegEndsStatement(next)) return this.nextToken();
+      }
 
       // Remember the last REAL token so the LBEG branch below can tell a
       // continuation from a new statement. LBEG itself is not a real token.
@@ -348,7 +374,14 @@ export function IndentTokenSource<TBase extends GeneratedLexerCtor>(Base: TBase,
       // 4. Handle Implicit Dedent (Column 0 check)
       // If we see a token starting at Col 0 that isn't EOF and isn't a Newline,
       // it implies we dropped back to base level (or some previous level).
-      else if (t.column === 0 && t.type !== Token.EOF && this.indentStack.length > 1) {
+      //
+      // Not inside an open ( or [ at v6, where a column-0 `)` closes a call
+      // that began in an indented block (run 75178dcf; parity set 2026-12:
+      // `if barstate.islast` / `    table.cell(` / `     t, 0, 0` / `)`). The
+      // RPAR has already been counted by step 2, so it is the opener's level
+      // that tells.
+      else if (t.column === 0 && t.type !== Token.EOF && this.indentStack.length > 1
+               && (COL0_ENDS_CALL || this.parenLevel + (t.type === T.RPAR || t.type === T.RSQBR ? 1 : 0) === 0)) {
         // We defer processing this token until we emit the Dedents
         this.pendingTokens.push(t);
         return this.handleIndentation(0, t);
@@ -360,6 +393,28 @@ export function IndentTokenSource<TBase extends GeneratedLexerCtor>(Base: TBase,
       }
 
       return t;
+    }
+
+    /** Is the line the LBEG just read introduces empty or a comment only? */
+    public lbegIsBlankOrComment(): boolean {
+      const c = this.inputStream?.LA(1);
+      const c2 = this.inputStream?.LA(2);
+      return c === 0x0a || c === 0x0d || c === -1 || (c === 0x2f && (c2 === 0x2f || c2 === 0x2a));
+    }
+
+    /**
+     * Does LBEG `t` start a line at the same or a shallower indent than the
+     * block it is in, with code on it? Then a comma before it ended a statement.
+     */
+    public lbegEndsStatement(t: Token): boolean {
+      const text = t.text ?? this.inputStream?.getTextFromInterval(new Interval(t.start, t.stop)) ?? "";
+      const nl = Math.max(text.lastIndexOf("\n"), text.lastIndexOf("\r"));
+      const indent = text.substring(nl + 1).replace(/\t/g, "    ").length;
+      const c = this.inputStream?.LA(1);
+      const c2 = this.inputStream?.LA(2);
+      if (c === 0x0a || c === 0x0d) return false;
+      if (c === 0x2f && (c2 === 0x2f || c2 === 0x2a)) return false;
+      return indent <= this.indentStack[this.indentStack.length - 1];
     }
 
     /** Is the line that LBEG token `t` introduces flush against column 0? */

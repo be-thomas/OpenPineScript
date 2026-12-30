@@ -11,6 +11,8 @@
  */
 import { Context } from "../context";
 import { val } from "../../../utils/v2/common";
+import { parseTickerId, buildTickerId } from "../tickerId";
+import { chartTypeId } from "../chartTypes";
 import { periodIndex, specSeconds as seconds } from "../timeframes";
 
 /**
@@ -23,10 +25,11 @@ export function period(ctx: Context): string {
   // v6: "timeframe.period always includes a multiplier. On a daily chart it
   // returns "1D", not "D"" — and a comparison against "D" is false there. A
   // resolution that is ONLY a unit letter gets the implicit 1 spelled out.
-  if (ctx.profile?.defaults.timeframeAlwaysMultiplied && /^[A-Za-z]+$/.test(String(ctx.resolution))) {
-    return `1${ctx.resolution}`;
-  }
-  return ctx.resolution;
+  // v1-v5 spell it the other way round, whichever way the host gave the chart: "D", "W", "M" (TradingView,
+  // vprobe-plots2/3-2026-12 tfp, libv5: a v5 script and a v5 library read "D" on a 1D chart; a v6 script reads "1D").
+  const r = String(ctx.resolution);
+  if (ctx.profile?.defaults.timeframeAlwaysMultiplied) return /^[A-Za-z]+$/.test(r) ? `1${r}` : r;
+  return /^1[DWM]$/i.test(r) ? r.slice(1) : r;
 }
 
 /**
@@ -36,9 +39,10 @@ export function period(ctx: Context): string {
  * @returns {integer} Minutes per bar, 0 for daily and above.
  */
 export function interval(ctx: Context): number {
-  const r = String(ctx.resolution);
-  const n = parseInt(r, 10);
-  return Number.isFinite(n) && String(n) === r.trim() ? n : 0;
+  // TradingView: the timeframe's multiplier -- "60" 60, "D" 1, "5D" 5, "12M" 12, "30S" 30.
+  const m = /^(\d*)[A-Za-z]*$/.exec(String(ctx.resolution).trim());
+  if (!m) return 0;
+  return m[1] === "" ? 1 : parseInt(m[1], 10);
 }
 
 /**
@@ -47,7 +51,7 @@ export function interval(ctx: Context): number {
  * @returns {bool}
  */
 export function isintraday(ctx: Context): boolean {
-  return interval(ctx) > 0;
+  return /^\d+[ST]?$/.test(String(ctx.resolution).trim().toUpperCase());
 }
 
 /**
@@ -56,7 +60,17 @@ export function isintraday(ctx: Context): boolean {
  * @returns {bool}
  */
 export function isdaily(ctx: Context): boolean {
-  return String(ctx.resolution).toUpperCase() === "D";
+  return /^\d*D$/.test(String(ctx.resolution).trim().toUpperCase());
+}
+
+/**
+ * Is the chart's timeframe days, weeks or months? The v1-v3 flat spelling of
+ * `timeframe.isdwm` (TradingView ran //@version=3 scripts reading it: f7288b40c7, 1a4f45ee6b).
+ * @getter
+ * @returns {bool}
+ */
+export function isdwm(ctx: Context): boolean {
+  return /^\d*[DWM]$/.test(String(ctx.resolution).trim().toUpperCase());
 }
 
 /**
@@ -65,7 +79,7 @@ export function isdaily(ctx: Context): boolean {
  * @returns {bool}
  */
 export function isweekly(ctx: Context): boolean {
-  return String(ctx.resolution).toUpperCase() === "W";
+  return /^\d*W$/.test(String(ctx.resolution).trim().toUpperCase());
 }
 
 /**
@@ -74,7 +88,7 @@ export function isweekly(ctx: Context): boolean {
  * @returns {bool}
  */
 export function ismonthly(ctx: Context): boolean {
-  return String(ctx.resolution).toUpperCase() === "M";
+  return /^\d*M$/.test(String(ctx.resolution).trim().toUpperCase());
 }
 
 /**
@@ -179,7 +193,7 @@ export const timeframe = {
     // dividing by a nominal week grouped Thursday to Wednesday and a weekly
     // `change` fired on the wrong day. Months are worse — 28 to 31 days against
     // a nominal 30 drifts a whole month out of step inside two years.
-    const period = periodIndex(ctx.time, spec);
+    const period = periodIndex(ctx.time, spec, ctx.runsAroundTheClock());
     if (!Number.isFinite(period)) return false;
 
     const changed = state.period !== null && period !== state.period;
@@ -260,6 +274,21 @@ export function timenow(ctx: Context): number {
 }
 
 /**
+ * `updatetime` — undocumented, and accepted by TradingView: the time of the bar's latest update. On a
+ * historical bar that is the bar's open time; on the live bar, the moment of its last tick (TradingView,
+ * BINANCE:BTCUSDT 1h, probes dev-docs/tv-parity/_probes/r3a-2026-12/e1 a-upd, v1-v6: equal to `time` on every
+ * closed bar, 48 s after the capture began on the live one; never na, also through `security()`).
+ * The live bar's last tick is not known here: the clock (`timenow`) stands in for it.
+ * @getter
+ * @returns {integer} UNIX timestamp in milliseconds.
+ */
+export function updatetime(ctx: Context): number {
+  if (ctx.is_realtime) return ctx.now;
+  const t = ctx.vars.get("opsv2_time");
+  return Number(t !== undefined && t !== null && typeof (t as any).valueOf === "function" ? (t as any).valueOf() : t);
+}
+
+/**
  * `heikinashi(symbol)` — a symbol whose bars are Heikin-Ashi transformed.
  *
  * Pine models this as a TICKER TRANSFORM, not a series function: the result is
@@ -278,7 +307,9 @@ export function timenow(ctx: Context): number {
  */
 export function heikinashi(symbol: any): string {
   const s = String(symbol != null && typeof symbol.valueOf === "function" ? symbol.valueOf() : symbol);
-  return s.startsWith(HEIKINASHI_PREFIX) ? s : HEIKINASHI_PREFIX + s;
+  // Printed in TradingView's JSON form; data lookups map it back (tickerId.toInternalTickerId).
+  const p = parseTickerId(s);
+  return buildTickerId(p.symbol, p.mods, p.prefix || HEIKINASHI_PREFIX);
 }
 
 /**
@@ -309,16 +340,12 @@ export const HEIKINASHI_PREFIX = "heikinashi:";
  *     renko_low = security(renko_t, timeframe.period, low)
  *
  * Unlike Heikin-Ashi, none of these transforms is a per-bar formula over the
- * chart's OHLCV. Renko and Point & Figure DISCARD time — a brick or a column is
- * emitted when price moves far enough, so one chart bar may produce several
- * bricks or none — and Kagi and Line Break rebuild the bar series from a
- * reversal rule. Reconstructing any of them needs intrabar prices this engine
- * is not given.
- *
- * Returning the plain symbol would be the silent failure: `security()` would
- * hand back ordinary candles and the script would run to completion with
- * numbers that are wrong in a way nothing could detect. So these refuse, the
- * same way an unsupplied `request.financial` refuses.
+ * chart's OHLCV: one base bar may add several bricks or none. Traditional Renko
+ * and Line Break are built from the base candles' closes the way TradingView
+ * builds them (../chartTypes.ts, probes _probes/r4e9-2026-12). Kagi, Point &
+ * Figure and ATR-sized Renko still refuse: returning the plain symbol would be
+ * the silent failure, `security()` handing back ordinary candles and the script
+ * running to completion with numbers wrong in a way nothing could detect.
  *
  * Leaving the names UNBOUND was the previous behaviour, and it was worse still:
  * four of TradingView's own v4 documentation examples died with
@@ -336,14 +363,57 @@ function refuseChartType(name: string, detail: string): never {
   );
 }
 
-/** @returns {string} Never returns — Renko bricks cannot be rebuilt here. */
-export function renko(_symbol: any, _style?: any, _param?: any): string {
-  return refuseChartType("renko", "Renko bricks");
+const STYLES = new Set(["traditional", "atr", "percentagebased", "percentage"]);
+
+/**
+ * `renko(symbol, style, param)` (v4), `ticker.renko(symbol, style, param, request_wicks, source)` (v5, v6),
+ * `renko(symbol, source, style, param)` (v1 to v3, told apart by the second argument being a source).
+ *
+ * The "Traditional" style is built from the base candles (see ../chartTypes.ts). "ATR" is refused where it is
+ * requested (Context.chartTypeData): TradingView
+ * sizes its box from an ATR it computes and caches on its servers. Probes _probes/r4e9-2026-12 b2-b4
+ * (BINANCE:BTCUSDT 1h, one load): ATR lengths 14, 15, 16, 19, 21 and 37 to 53 gave box 500 while length 20
+ * gave 350, which no ATR curve of the chart's candles produces, and the same lengths gave 600, 550 or 450
+ * in captures a few days apart. A box guessed from the candles would be silently wrong.
+ *
+ * @returns {string} The symbol, marked for Renko bricks.
+ */
+export function renko(symbol: any, style?: any, param?: any, request_wicks?: any, source?: any): string {
+  const sym = String(val(symbol) ?? "");
+  let st = String(val(style) ?? "Traditional"), p = val(param), w = val(request_wicks), src = val(source);
+  if (!STYLES.has(st.toLowerCase()) && STYLES.has(String(val(param) ?? "").toLowerCase())) {
+    // v1-v3: renko(symbol, source, style, param). The source changes nothing: TradingView probes
+    // _probes/r4e9-2026-12 b6 r_v1_open / r_v1_close (v1, box 100): "open" and "close" give the same bricks on
+    // every bar, built from the closes.
+    st = String(val(param)); p = val(request_wicks); w = false; src = "close";
+  }
+  // Any other style is refused where its bricks are requested (Context.chartTypeData), not here: a script
+  // choosing between an "ATR" and a "Traditional" id with a ternary builds both.
+  const s0 = String(src ?? "close").toLowerCase();
+  if (s0 !== "close") {
+    throw new Error(`renko: the "${src}" source is not supported here (Renko is built from closes).`);
+  }
+  const styleName = st.toLowerCase() === "traditional" ? "Traditional" : st.toLowerCase() === "atr" ? "ATR" : st;
+  return chartTypeId({ kind: "renko", style: styleName, param: Number(p), wicks: w === true, source: s0 }, sym);
 }
 
-/** @returns {string} Never returns — Line Break bars cannot be rebuilt here. */
-export function linebreak(_symbol: any, _lines?: any): string {
-  return refuseChartType("linebreak", "Line Break bars");
+/**
+ * `linebreak(symbol, lines)` (v3 to v6, `ticker.linebreak` from v5), `linebreak(symbol, source, lines)`
+ * (v1, v2: TradingView rejects the two-argument call there, probes _probes/r4e9-2026-12 b6 lb_v1, lb_v2).
+ * Built from the base candles' closes (see ../chartTypes.ts).
+ *
+ * @returns {string} The symbol, marked for Line Break lines.
+ */
+export function linebreak(symbol: any, lines?: any, number_of_lines?: any): string {
+  const sym = String(val(symbol) ?? "");
+  let n = val(lines), src: any = "close";
+  const third = val(number_of_lines);
+  if (n === undefined || n === null) n = third;   // linebreak(symbol, number_of_lines = 3)
+  else if (third !== undefined && third !== null) { src = n; n = third; }
+  if (String(src).toLowerCase() !== "close") {
+    throw new Error(`linebreak: the "${src}" source is not supported here (Line Break is built from closes).`);
+  }
+  return chartTypeId({ kind: "linebreak", lines: Number(n), source: "close" }, sym);
 }
 
 /** @returns {string} Never returns — Kagi lines cannot be rebuilt here. */

@@ -228,6 +228,10 @@ const V4_PALETTE: Readonly<Record<string, string>> = {
   "color.yellow": "#FFEB3B",
 };
 
+function withAligned(p: LanguageProfile): LanguageProfile {
+  return { ...p, defaults: { ...p.defaults, alignsTimeframe: true } };
+}
+
 function withPalette(p: LanguageProfile, palette: Readonly<Record<string, string>>): LanguageProfile {
   return { ...p, defaults: { ...p.defaults, palette } };
 }
@@ -235,11 +239,15 @@ function withPalette(p: LanguageProfile, palette: Readonly<Record<string, string
 export const LANGUAGE_PROFILES: Readonly<Record<PineVersion, LanguageProfile>> = {
   // v1 and v2 are semantically identical — TradingView states v2 is "fully
   // backwards compatible" with v1, the annotation being the only difference.
-  1: withPalette(profile(1), V1_PALETTE),
-  2: withPalette(profile(2), V1_PALETTE),
+  //
+  // `time("D")` on an hourly chart is the day's open at every version, not only v5+: v3 443471a0 detects
+  // a new day with `t[1] < t` on it, and with the bar's own time it reset its daily range every bar
+  // and never traded (TradingView: 4 trades).
+  1: withAligned(withPalette(profile(1), V1_PALETTE)),
+  2: withAligned(withPalette(profile(2), V1_PALETTE)),
 
   // The one v2→v3 behaviour change that is neither syntax nor a rejection rule.
-  3: profile(3, { defaults: { scriptDirective: "study", securityLookahead: "off", palette: V1_PALETTE } }),
+  3: profile(3, { defaults: { scriptDirective: "study", securityLookahead: "off", palette: V1_PALETTE, alignsTimeframe: true } }),
 
   // v4 INVERTS the bar-counter ban. `n` was renamed to `bar_index`, and the old
   // spelling is gone — a v4 script using `n` gets "Undeclared identifier 'n'"
@@ -252,7 +260,7 @@ export const LANGUAGE_PROFILES: Readonly<Record<PineVersion, LanguageProfile>> =
   4: {
     ...profile(4),
     banned: bannedBarCounter(4),
-    defaults: { scriptDirective: "study", securityLookahead: "off", palette: V4_PALETTE },
+    defaults: { scriptDirective: "study", securityLookahead: "off", palette: V4_PALETTE, alignsTimeframe: true },
   },
 
   // v5 keeps v4's bar-counter rename and renames the DIRECTIVE: study()

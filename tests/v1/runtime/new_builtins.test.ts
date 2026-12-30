@@ -175,8 +175,11 @@ describe("version gating follows TradingView's release notes", () => {
 
 describe("unsupported things are refused, not approximated", () => {
   it("the non-standard chart tickers refuse rather than return a plain symbol", () => {
-    expect(() => run('//@version=4\nstudy("t")\nx = renko(syminfo.tickerid, "ATR", 10)\nplot(1)', 2))
-      .toThrow(/cannot build Renko bricks/);
+    // Renko Traditional and Line Break are built (chart_types_renko_linebreak_tv.test.ts); an ATR box is
+    // refused when it is requested: TradingView's servers compute and cache it.
+    expect(() => run('//@version=4\nstudy("t")\nx = renko(syminfo.tickerid, "ATR", 10)\nplot(security(x, timeframe.period, close))', 2))
+      .toThrow(/box size is computed and cached by TradingView/);
+    expect(() => run('//@version=4\nstudy("t")\nx = kagi(syminfo.tickerid, 1)\nplot(1)', 2)).toThrow(/^kagi: /);
   });
 
 });
@@ -207,8 +210,9 @@ describe("the two silent namespace gaps", () => {
     expect(() => at(5)).not.toThrow();
   });
 
-  it("a degenerate range does not divide by zero", () => {
-    expect(color.from_gradient(5, 7, 7, "#000000ff", "#ffffffff")).toBe("#ffffffff");
+  it("a degenerate range does not divide by zero: it is no colour, as on TradingView", () => {
+    // _probes/r3a-2026-12 batch2 p8 (v4-v6): from_gradient(50, 50, 50, ...) is r, g, b 0 at transparency 100.
+    expect(color.from_gradient(5, 7, 7, "#000000ff", "#ffffffff")).toBe("#00000000");
   });
 
   it("alert() fires on realtime bars only", () => {

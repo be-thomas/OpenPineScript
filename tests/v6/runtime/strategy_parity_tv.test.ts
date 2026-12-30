@@ -206,17 +206,23 @@ if bar_index == 1
       expect(t[0].entryPrice).toBe(100);
     });
 
-    it("an exit with a trailing stop is left to the next bar (not probed at the close)", () => {
+    // TradingView, v4 to v6 (_probes/r2t-2026-12/pooctrail): a stop or limit beyond the close fills at that close
+    // with a trail as well. This test said the trail held it to the next bar; that was never probed.
+    it("an exit with a trailing stop fills at the placing bar's close too", () => {
       const t = run(src(v, "stop = 105, trail_points = 1, trail_offset = 1", "long"), bars).trades;
       expect(t).toHaveLength(1);
-      expect(t[0].exitBarIndex).toBe(3);
+      expect(t[0].exitBarIndex).toBe(2);
+      expect(t[0].exitPrice).toBe(100);
     });
   });
 
-  it("v4 is not probed and fills a long stop at the next bar's open", () => {
+  // TradingView, v4 with process_orders_on_close: a breached exit fills at the placing bar's close, as v5 and v6
+  // (probes vprobe-trades-2026-12/scale2, capture b3-out/14_v4_scale2: rows at 20:00, the placing bar's close, not 21:00).
+  // This test said the v4 fill waits for the next bar's open (bar 3 at 101); that was never probed.
+  it("v4 fills a long stop at the placing bar's close, like v5 and v6", () => {
     const t = run(src(4, "stop = 105", "long"), bars).trades;
     expect(t).toHaveLength(1);
-    expect(t[0].exitBarIndex).toBe(3);
-    expect(t[0].exitPrice).toBe(101);
+    expect(t[0].exitBarIndex).toBe(2);
+    expect(t[0].exitPrice).toBe(100);
   });
 });

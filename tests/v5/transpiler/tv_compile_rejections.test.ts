@@ -51,12 +51,12 @@ describe("color.new without transparency", () => {
 describe("input.string with a colour default", () => {
   it("v6", () =>
     rejects(`${V6}indicator("x")\ns = input.string(defval = color.red, title = "c")\nplot(close)\n`,
-      'Cannot call "input.string" with argument "defval"="color.red". An argument of "const color" type was used but a "const string" is expected.'));
+      'Cannot call "input.string" with argument "defval"="color.red". An argument of "const color" type was used but a "const string"  is expected.'));
   it("v5", () =>
     rejects(`${V5}indicator("x")\ns = input.string(defval = color.green, title = "c")\nplot(close)\n`,
       "Cannot call 'input.string' with argument 'defval'='color.green'. An argument of 'const color' type was used but a 'const string' is expected."));
   it("positional hex literal", () =>
-    rejects(`${V6}indicator("x")\ns = input.string(#ff0000)\nplot(close)\n`, "'const color'".replace(/'/g, '"')));
+    rejects(`${V6}indicator("x")\ns = input.string(#ff0000)\nplot(close)\n`, "\"literal color\""));
   it("allows a string", () => accepts(`${V6}indicator("x")\ns = input.string("a")\nplot(close)\n`));
 });
 

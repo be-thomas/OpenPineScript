@@ -17,9 +17,13 @@ describe("entryPrice", () => {
       const s = new Session();
       s.setChart({ symbol: "T:X", timeframe: "D", mintick: 0.01, type: "crypto", currency: "USD", timezone: "Etc/UTC" } as any);
       const long = version === 1 || version === 4 ? "true" : "strategy.long";
-      const header = version === 1 ? "" : "strategy(\"S\")\n";
+      const header = "strategy(\"S\")\n";
       const n = version === 1 ? "n" : "bar_index";
-      const c = s.compile(`//@version=${version}\n${header}if ${n} == 5\n    strategy.entry("L", ${long}, 100)\nif ${n} == 10\n    strategy.close("L")\n`);
+      // v1 has no `if` (TradingView refuses it): the orders are gated with `when`.
+      const body = version === 1
+        ? `strategy.entry("L", ${long}, 100, when = ${n} == 5)\nstrategy.close("L", when = ${n} == 10)\n`
+        : `if ${n} == 5\n    strategy.entry("L", ${long}, 100)\nif ${n} == 10\n    strategy.close("L")\n`;
+      const c = s.compile(`//@version=${version}\n${header}${body}`);
       expect(c.errors).toEqual([]);
       // Entry placed on bar 5 fills at bar 6's open, 92.85.
       const r = s.runHistory(bars);

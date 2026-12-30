@@ -132,11 +132,10 @@ plot(n, "chart")
     expect(r.drawings.filter((d: any) => d.kind === "label").length).toBe(12);
   });
 
-  it("security_lower_tf does not run the script per intrabar (no TradingView probe of state there)", () => {
-    // Running the script in the lower-timeframe context would cost one script execution per
-    // intrabar (up to 100,000), and no TradingView probe shows what state read through
-    // request.security_lower_tf returns. Until one does, the expression is evaluated in place,
-    // as before context runs existed. The request.security call is the control: it does run.
+  it("security_lower_tf runs the script per intrabar for an expression reading its state", () => {
+    // TradingView probe r3m-2026-12/O (BINANCE:BTCUSDT 1h, "5", v5 and v6): a function returning a `var`
+    // counter, requested through request.security_lower_tf, counts the intrabars, the last one equal to what
+    // request.security of the same function returns. An expression reading no state still runs in place.
     const spy = vi.spyOn(Context.prototype as any, "runInContext");
     try {
       const ltf = mk(48, (i) => 100 + i, H / 4);
@@ -148,18 +147,18 @@ count() => n
 a = request.security_lower_tf(syminfo.tickerid, "15", count())
 c = request.security_lower_tf(syminfo.tickerid, "15", ta.cum(1))
 if barstate.islast
-    log.info("{0} {1}", str.tostring(a.size()), str.tostring(c))
+    log.info("{0} {1}", str.tostring(a), str.tostring(c))
 plot(close)
 `, { data: [["BINANCE:BTCUSDT", "15", ltf]] });
-      expect(logs).toEqual(["4 [45, 46, 47, 48]"]);
-      expect(spy).not.toHaveBeenCalled();
+      expect(logs).toEqual(["[45, 46, 47, 48] [45, 46, 47, 48]"]);
+      expect(spy).toHaveBeenCalled();
+      spy.mockClear();
       run(`//@version=6
 indicator("t")
-var int n = 0
-n += 1
-plot(request.security(syminfo.tickerid, "240", n), "n")
-`, { bars: mk(16, (i) => 100 + i) });
-      expect(spy).toHaveBeenCalled();
+c = request.security_lower_tf(syminfo.tickerid, "15", ta.cum(1))
+plot(close)
+`, { data: [["BINANCE:BTCUSDT", "15", ltf]] });
+      expect(spy).not.toHaveBeenCalled();
     } finally {
       spy.mockRestore();
     }
@@ -201,5 +200,126 @@ plot(b, "b")
     // The forming 4h bar is counted once, and its max is the last tick's, not the 400 an earlier tick saw.
     expect(a).toBe(4);
     expect(b).toBe(200);
+  });
+
+  it("two requests of one timeframe that read state follow the live bar and its commit like one", () => {
+    // Both share one requested context: the bar the first commits must not be run again for the second.
+    const decl = (extra: string, plotB = "") => `//@version=6
+indicator("t")
+var int n = 0
+n += 1
+var float mx = 0.0
+mx := math.max(mx, close)
+fa() => n * 10 + mx
+fb() => n + mx
+a = request.security(syminfo.tickerid, "240", fa())
+${extra}plot(a, "a")
+${plotB}`;
+    const live = (src: string) => {
+      const s = new Session();
+      s.setChart({ symbol: "BINANCE:BTCUSDT", timeframe: "60" });
+      expect(s.compile(src).errors).toEqual([]);
+      const hist = mk(14, (i) => 100 + i);
+      s.runHistory(hist, { realtimeFollows: true });
+      const at = (k: number) => hist[13].time + k * H;
+      const out: number[] = [];
+      for (const [k, c] of [[1, 400], [1, 300], [2, 250], [3, 260], [4, 270], [5, 280], [5, 290]] as const) {
+        const d: any = s.tick({ time: at(k), open: 1, high: 500, low: 0, close: c, volume: 1 });
+        out.push(d.series[0].value);
+      }
+      return out;
+    };
+    const one = live(decl(""));
+    const two = live(decl(`b = request.security(syminfo.tickerid, "240", fb())\n`, `plot(b, "b")\n`));
+    expect(two).toEqual(one);
+  });
+
+  it("many requests that read state run the script once per requested bar, not once per request (memory)", () => {
+    // N requests of the chart's own series that read `var` state: each requested context ran the script, and met
+    // the other N-1 requests there, so N*N contexts kept the whole history (a 17,000-bar script ran out of memory).
+    const N = 12, n = 600;
+    const src = `//@version=6
+indicator("t")
+var int cnt = 0
+cnt += 1
+` + Array.from({ length: N }, (_, k) => `f${k}() => cnt * ${k + 1} + close\nplot(request.security(syminfo.tickerid, "60", f${k}()), "p${k}")`).join("\n") + "\n";
+    const spy = vi.spyOn(Context.prototype as any, "securitySubContext");
+    const runs = vi.spyOn(Context.prototype as any, "runInContext");
+    try {
+      const { col } = run(src, { bars: mk(n, (i) => 100 + (i % 7)) });
+      // each request's own sub-context only (a restart of the run builds them again), not N*N
+      expect(spy.mock.calls.length).toBeLessThan(2 * N * 6);
+      // one script run per requested bar for the group, plus none for the sites that read its record
+      expect(runs.mock.calls.length).toBeLessThanOrEqual(n * 6);
+      for (let k = 0; k < N; k++) {
+        const v = col(`p${k}`);
+        // cnt is the requested context's own count: bar i has cnt i + 1
+        expect(v[0]).toBe(1 * (k + 1) + 100);
+        expect(v[n - 1]).toBe(n * (k + 1) + 100 + ((n - 1) % 7));
+      }
+    } finally {
+      spy.mockRestore();
+      runs.mockRestore();
+    }
+  });
+  it("a function reached through the shared run is evaluated once per requested bar", () => {
+    // The shared run used to evaluate the requested expression once more after the script ran, so a function that
+    // pushes to its own `var` array filled it twice as fast (RE10043 at 100,000 on a long lower-timeframe request).
+    const n = 100;
+    const src = `//@version=6
+indicator("t")
+var int cnt = 0
+cnt += 1
+f() =>
+    var arr = array.new_int()
+    array.push(arr, cnt)
+    array.size(arr)
+plot(request.security(syminfo.tickerid, "60", f()), "a")
+`;
+    expect(run(src, { bars: mk(n, (i) => 100 + (i % 7)) }).col("a")[n - 1]).toBe(n);
+  });
+
+  it("a site that starts late still reads its own run from the first bar", () => {
+    // Sites of one timeframe share a run of the script; one whose first evaluation comes after the others have
+    // run on must not start from where they are.
+    const src = (only: boolean) => `//@version=6
+indicator("t")
+var int cnt = 0
+cnt += 1
+fa() => cnt * 3 + close
+fb() => cnt * 5 + close
+${only ? "" : 'a = request.security(syminfo.tickerid, "60", fa())\nplot(a, "a")\n'}b = bar_index > 400 ? request.security(syminfo.tickerid, "60", fb()) : na
+plot(b, "b")
+`;
+    const bars = mk(700, (i) => 100 + (i % 7));
+    expect(run(src(false), { bars }).col("b")).toEqual(run(src(true), { bars }).col("b"));
+  });
+
+  it("the history a requested context keeps stays bounded, and still reaches 9,000 bars back (memory)", () => {
+    // The script runs in each requested context on every requested bar and each context kept every series whole:
+    // long runs of several state-reading requests ran out of memory. A read up to 10,000 bars back (RE10007) stays exact.
+    const n = 25_000;
+    const { s, col } = run(`//@version=6
+indicator("t")
+var int cnt = 0
+cnt += 1
+fa() => cnt * 0 + close[9000]
+fb() => cnt * 2 + close
+plot(request.security(syminfo.tickerid, "60", fa()), "a")
+plot(request.security(syminfo.tickerid, "60", fb()), "b")
+`, { bars: mk(n, (i) => 100 + (i % 7)) });
+    const a = col("a");
+    expect(a[n - 1]).toBe(100 + ((n - 1 - 9000) % 7));
+    expect(a[20_000]).toBe(100 + ((20_000 - 9000) % 7));
+    let checked = 0, longest = 0;
+    const walk = (ctx: any, depth: number) => {
+      for (const st of ctx.htfStates.values()) {
+        for (const series of st.sub.vars.values()) { longest = Math.max(longest, series.buffer.length); checked++; }
+        if (depth < 2) walk(st.sub, depth + 1);
+      }
+    };
+    walk((s as any).ctx, 0);
+    expect(checked).toBeGreaterThan(8);
+    expect(longest).toBeLessThanOrEqual(20_003);
   });
 });

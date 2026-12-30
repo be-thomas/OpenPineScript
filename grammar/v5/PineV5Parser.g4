@@ -8,17 +8,17 @@
 //
 // ── while is a STATEMENT, switch is an EXPRESSION ───────────────────────────
 //
-// The distinction is TradingView's, not a convenience: `while` evaluates to
-// nothing and may not be bound, whereas `switch` is routinely written as
+// `while` is an expression like `for`: it has the value of its last completed
+// iteration, and `r = while ...` compiles (TradingView v5, v6: probes
+// vprobe-trades2-2026-12/loops whileasg). `switch` is routinely written as
 //
 //     dir = switch signal
 //         1  => "long"
 //         -1 => "short"
 //         => "flat"
 //
-// So `while_expr` is admitted only in the two *_stmt_content rules, and
-// `switch_expr` is additionally an alternative of `arith_expr`. Putting `while`
-// in `arith_expr` would accept `x = while ...`, which TradingView rejects.
+// So `while_expr` and `switch_expr` are alternatives of `arith_expr`, and
+// `while_expr` stays in the two *_stmt_content rules as before.
 //
 // ── Why switch_case takes an optional subject ───────────────────────────────
 //
@@ -344,8 +344,8 @@ local_stmt_content
   ;
 
 // `switch` and `for … in` join `if` and `for` as constructs that are both a
-// statement and an expression; `while` deliberately does not.
+// statement and an expression.
 //
 // `local_stmt_content` needs no `for_in_expr` alternative of its own: it
 // reaches one through `arith_expr`, exactly as it already reaches `for_expr`.
-arith_expr : ternary_expr | if_expr | for_expr | for_in_expr | switch_expr ;
+arith_expr : ternary_expr | if_expr | for_expr | for_in_expr | switch_expr | while_expr ;

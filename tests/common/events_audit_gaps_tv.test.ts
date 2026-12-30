@@ -44,7 +44,9 @@ function run(src: string, n = 3) {
   const s = new Session();
   s.setChart({ timeframe: "60", symbol: "BINANCE:BTCUSDT" });
   const c = s.compile(src);
-  return { errors: c.errors.map((e: any) => e.message ?? String(e)), series: c.errors.length ? [] : s.runHistory(bars(n)).series };
+  // A run-time error on the compile dry bar no longer fails compile(): it comes from runHistory.
+  const r: any = c.errors.length ? null : s.runHistory(bars(n));
+  return { errors: (r ? r.errors : c.errors).map((e: any) => e.message ?? String(e)), series: r ? r.series : [] };
 }
 const col = (r: ReturnType<typeof run>, t: string) =>
   r.series.find(x => x.title === t)!.data.map((d: any) => d.value);
@@ -162,10 +164,10 @@ plot(x ? 1 : 0, "x")
 describe("v6 na()/nz() on a function parameter", () => {
   const call = (def: string) => run(head(6) + def + "\nplot(f(close > open))\n");
   it("refuses na() of a typed bool parameter", () => {
-    expect(call("f(bool a) => na(a) ? 1 : 0").errors.join("\n")).toMatch(/does not accept a 'bool'/);
+    expect(call("f(bool a) => na(a) ? 1 : 0").errors.join("\n")).toMatch(/Cannot call "na" with argument "x"="a"\. .*"simple float"  is expected/);
   });
   it("refuses nz() of a typed bool parameter", () => {
-    expect(call("f(bool a) => nz(a) ? 1 : 0").errors.join("\n")).toMatch(/does not accept a 'bool'/);
+    expect(call("f(bool a) => nz(a) ? 1 : 0").errors.join("\n")).toMatch(/Cannot call "nz" with argument "source"="a"\. .*"simple int"  is expected/);
   });
   it("allows na() of an untyped parameter (TradingView compiles it)", () => {
     expect(call("f(a) => na(a) ? 1 : 0").errors).toEqual([]);
@@ -175,7 +177,7 @@ describe("v6 na()/nz() on a function parameter", () => {
 describe("v6 still refuses na() on a script-scope bool", () => {
   it("a bool variable", () => {
     const r = run(head(6) + "b = close > open\nplot(na(b) ? 1 : 0)\n");
-    expect(r.errors.join("\n")).toMatch(/does not accept a 'bool'/);
+    expect(r.errors.join("\n")).toMatch(/Cannot call "na" with argument "x"="b"\. .*"simple float"  is expected/);
   });
 });
 
@@ -224,7 +226,7 @@ plot(v.twice(), "n")
 describe.each([5, 6])("array.percentrank index checks at v%i", v => {
   const qq = v === 5 ? "'" : '"';
   const floatMsg = `Cannot call ${qq}array.percentrank${qq} with argument ${qq}index${qq}=${qq}1.5${qq}. ` +
-    `An argument of ${qq}literal float${qq} type was used but a ${qq}series int${qq} is expected.`;
+    `An argument of ${qq}literal float${qq} type was used but a ${qq}series int${qq}${v === 5 ? " " : "  "}is expected.`;
   const prog = (body: string) => head(v) + `a = array.from(1.0, 5.0, 3.0)\nplot(${body})\n`;
   // A runtime error surfaces in the session's error list (phase "runtime").
   const runErr = (body: string) => run(prog(body), 1).errors;
@@ -240,7 +242,14 @@ describe.each([5, 6])("array.percentrank index checks at v%i", v => {
   it("refuses a float literal index, function form", () => {
     expect(run(prog("array.percentrank(a, 1.5)")).errors.join("\n")).toContain(floatMsg);
   });
-  it("refuses a float literal index, method form (message assumed by analogy with the function form; not probed)", () => {
+  it("refuses a float literal index, method form (same text as the function form, TV vprobe-plots3 ce3/pr*_method)", () => {
     expect(run(prog("a.percentrank(1.5)")).errors.join("\n")).toContain(floatMsg);
+  });
+  // TV columns 1-based: v6 fn L4:C27 and method L4:C20 (at the argument); v5 L4:C5 (at the call).
+  it.each([
+    ["array.percentrank(a, 1.5)", v === 5 ? 5 : 26],
+    ["a.percentrank(1.5)", v === 5 ? 5 : 19],
+  ])("reports %s at column %i", (body, col) => {
+    expect(run(prog(body)).errors.join("\n")).toContain(`@L4:C${col}:`);
   });
 });

@@ -32,12 +32,12 @@ describe("9000 orders", () => {
     const r = run(5);
     expect(r.errors).toHaveLength(1);
     expect(r.errors[0].phase).toBe("runtime");
-    expect(r.errors[0].message).toMatch(/more than 9000 orders/);
+    expect(r.errors[0].message).toMatch(/Maximum number of orders \(9000\) was reached\./);
     expect(r.barsProcessed).toBeLessThan(9500);
   });
 
   it("v4 stops the same way", () => {
-    expect(run(4).errors[0]?.message).toMatch(/more than 9000 orders/);
+    expect(run(4).errors[0]?.message).toMatch(/Maximum number of orders \(9000\) was reached\./);
   });
 
   it("v6 carries on through all 9500 bars", () => {

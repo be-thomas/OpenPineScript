@@ -34,6 +34,7 @@
 import { val } from "../../../utils/v2/common";
 import type { Context } from "../context";
 import { byField, sortKey, compareKeys } from "./sort_field";
+import { freshArray } from "../arrayMutations";
 
 type Matrix = any[][];
 
@@ -69,7 +70,17 @@ function mx(id: any, fn: string): Matrix {
 
 const num = (x: any): number => Number(val(x));
 const rowsOf = (m: Matrix): number => m.length;
-const colsOf = (m: Matrix): number => (m.length === 0 ? 0 : m[0].length);
+/**
+ * The column count of a matrix with no rows. `matrix.new<float>(0, 12)` is a 0x12 matrix on
+ * TradingView, and `add_row` then adds a row of 12 na (e9dd5fae: a monthly P&L table built that
+ * way; with the width lost, `set(r, 0, x)` threw "column 0 is out of bounds (size 0)" on bar 744
+ * and the strategy stopped before any trade; TradingView traded 3).
+ */
+const EMPTY_COLS: unique symbol = Symbol.for("opsv2.matrix.cols");
+const colsOf = (m: Matrix): number => (m.length === 0 ? ((m as any)[EMPTY_COLS] ?? 0) : m[0].length);
+function keepCols(m: Matrix, c: number): void {
+    Object.defineProperty(m, EMPTY_COLS, { value: c, enumerable: false, writable: true, configurable: true });
+}
 
 /**
  * "Matrix is too large. Maximum size of the matrix is 100,000 elements."
@@ -153,7 +164,9 @@ export const matrix = {
         const c = Math.max(0, Math.trunc(num(columns) || 0));
         checkSize(r, c, "new");
         const fill = val(initial_value);
-        return tag(Array.from({ length: r }, () => new Array(c).fill(fill)));
+        const m = tag(Array.from({ length: r }, () => new Array(c).fill(fill)));
+        if (r === 0 && c > 0) keepCols(m, c);
+        return m;
     },
 
     // --- Shape -------------------------------------------------------------
@@ -273,9 +286,12 @@ export const matrix = {
         const m = mx(id, "add_row");
         const at = row === undefined || row === null ? rowsOf(m) : Math.trunc(num(row));
         const width = colsOf(m);
-        const values = array_id === undefined || array_id === null
+        // An na array is no array: a row of na, as when it is omitted (TradingView probe fx1-2026-12/e6
+        // e6-addrow-v5/v6: add_row(m, rows, na) and add_col(m, cols, na) twice from 0x3 leave 2x5, all na).
+        const given = array_id === undefined || array_id === null ? undefined : freshArray(val(array_id));
+        const values = !Array.isArray(given)
             ? new Array(width).fill(NaN)
-            : (val(array_id) as any[]).slice();
+            : given.slice();
         if (rowsOf(m) > 0 && values.length !== width) {
             throw new Error(
                 `matrix.add_row: row has ${values.length} elements, matrix has ${width} columns`,
@@ -292,9 +308,12 @@ export const matrix = {
         const m = mx(id, "add_col");
         const at = column === undefined || column === null ? colsOf(m) : Math.trunc(num(column));
         const height = rowsOf(m);
-        const values = array_id === undefined || array_id === null
+        // An na array is no array: a col of na, as when it is omitted (TradingView probe fx1-2026-12/e6
+        // e6-addrow-v5/v6: add_row(m, rows, na) and add_col(m, cols, na) twice from 0x3 leave 2x5, all na).
+        const given = array_id === undefined || array_id === null ? undefined : freshArray(val(array_id));
+        const values = !Array.isArray(given)
             ? new Array(height).fill(NaN)
-            : (val(array_id) as any[]).slice();
+            : given.slice();
         // An EMPTY matrix takes its ROW COUNT from the first column added, the
         // way `add_row` just above takes its column count from the first row.
         // `matrix.new<float>()` followed by `add_col` is how four of
@@ -323,7 +342,10 @@ export const matrix = {
     remove_row: (id: any, row?: any): any[] => {
         const m = mx(id, "remove_row");
         const at = row === undefined || row === null ? rowsOf(m) - 1 : Math.trunc(num(row));
-        return m.splice(index(at, rowsOf(m), "remove_row", "row"), 1)[0];
+        const width = colsOf(m);
+        const out = m.splice(index(at, rowsOf(m), "remove_row", "row"), 1)[0];
+        if (m.length === 0) keepCols(m, width);
+        return out;
     },
 
     remove_col: (id: any, column?: any): any[] => {
@@ -402,11 +424,16 @@ export const matrix = {
         const flat = m.flat();
         const r = Math.trunc(num(rows)), c = Math.trunc(num(columns));
         if (r * c !== flat.length) {
-            throw new Error(
-                `matrix.reshape: cannot reshape ${flat.length} elements into ${r}x${c}`,
-            );
+            // TradingView's RE10054 (_probes/r4e8-2026-12 b3 rsbad_v5, rsbad_v6).
+            throw new Error("New matrix must be of same area as original matrix");
         }
-        return tag(Array.from({ length: r }, (_, i) => flat.slice(i * c, i * c + c)));
+        // In place, as TradingView does (matrix.reshape returns void): the matrix the script holds is the one
+        // reshaped. A copy left the script's matrix as it was, so a 1x216 add_row'ed flat buffer reshaped to
+        // 2x108 stayed 1x216 (ed694af3: a library's "matmul shape mismatch" stopped the script on bar 15528).
+        m.length = 0;
+        for (let i = 0; i < r; i++) m.push(flat.slice(i * c, i * c + c));
+        if (r === 0) keepCols(m, c);
+        return m;
     },
 
     concat: (id1: any, id2: any): Matrix => {
@@ -451,7 +478,7 @@ export const matrix = {
      */
     mult: (id1: any, id2: any): any => {
         const a = mx(id1, "mult");
-        const other = val(id2);
+        const other = freshArray(val(id2));
 
         if (typeof other === "number") return tag(a.map(r => r.map(x => num(x) * other)));
 

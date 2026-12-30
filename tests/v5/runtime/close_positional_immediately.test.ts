@@ -4,7 +4,8 @@
  * v5/v6: `strategy.close(id, comment, qty, qty_percent, alert_message,
  * immediately, disable_alert)` (v5 has `when` after `id`) and
  * `strategy.close_all(comment, alert_message, immediately, disable_alert)`; v5
- * also has `when` first in `close_all`. `disable_alert` is accepted and unused.
+ * also has `when` first in `close_all` (TradingView v5, _probes/r3s-2026-12/cab: `strategy.close_all(true, "EXP")`
+ * closes with the signal "EXP"). `disable_alert` is accepted and unused.
  */
 import { describe, it, expect } from "vitest";
 import { Session } from "../../../runtime/v1/session";
@@ -28,7 +29,7 @@ function run(version: 5 | 6, close: string) {
 describe("positional immediately", () => {
   const calls: Record<5 | 6, string[]> = {
     5: ['strategy.close("L", true, "c", na, na, "", true)', 'strategy.close("L", true, "c", na, na, "", true, false)',
-        'strategy.close_all("c", true, "", true)', 'strategy.close_all("c", true, "", true, false)'],
+        'strategy.close_all(true, "c", "", true)', 'strategy.close_all(true, "c", "", true, false)'],
     6: ['strategy.close("L", "c", na, na, "", true)', 'strategy.close("L", "c", na, na, "", true, false)',
         'strategy.close_all("c", "", true)', 'strategy.close_all("c", "", true, false)'],
   };

@@ -31,7 +31,10 @@
 import { val } from "../../../utils/v2/common";
 import { Context } from "../context";
 import { FORMAT_PREFIX, format as formatConstants } from "./format";
+import { zonedFields, isValidZone, zoneErrorMessage, zoneDisplayName } from "../zones";
+import { PineRuntimeError } from "./errors";
 import { CONST_DEFAULT } from "../constDefault";
+import { freshArray } from "../arrayMutations";
 
 /** Pine renders every flavour of "no value" as the string `NaN`. */
 function isNa(v: any): boolean {
@@ -71,7 +74,8 @@ function formatNumber(n: number, format: string): string {
         // A point with no 0/# after it, followed by literal characters, is printed as it stands after the
         // integer part: TradingView renders str.tostring(41.69, "#.1") as "42.1" (capture n162), not "421".
         const pt = core.indexOf(".");
-        if (pt !== -1 && suffix !== "" && !/[0#]/.test(core.slice(pt + 1))) { suffix = core.slice(pt) + suffix; core = core.slice(0, pt); }
+        const pointToSuffix = pt !== -1 && suffix !== "" && !/[0#]/.test(core.slice(pt + 1));
+        if (pointToSuffix) { suffix = core.slice(pt) + suffix; core = core.slice(0, pt); }
 
         const dot = core.indexOf(".");
         const intSpec = dot === -1 ? core : core.slice(0, dot);
@@ -113,9 +117,13 @@ function formatNumber(n: number, format: string): string {
         }
 
         const literal = (t: string) => t.replace(/'/g, "");
-        const body = frac.length > 0 ? `${whole}.${frac}` : whole;
+        // A pattern ending in the point keeps it (Java decimalSeparatorAlwaysShown): "#." prints "40." (TradingView r2).
+        const body = frac.length > 0 ? `${whole}.${frac}` : (dot !== -1 && fracSpec === "" ? `${whole}.` : whole);
         const zero = !/[1-9]/.test(whole + frac);
-        const sign = forceMinus && !zero ? "-" : "";
+        // A negative number that rounds to zero prints no sign ("#.#": -0.04 is "0"), except when the point is
+        // printed with its literal after it: TradingView gives "-0.2" for str.tostring(-0.04, "#.2") and
+        // str.tostring(-0.0049, "0.2") (probe r3m-2026-12/H, v5 and v6), where the sign was dropped ("0.2").
+        const sign = forceMinus && (!zero || pointToSuffix) ? "-" : "";
         return `${sign}${literal(prefix)}${body}${literal(suffix)}`;
     };
 
@@ -181,6 +189,9 @@ function numberToString(v: number, version: number, isConst: boolean): string {
         return isConst ? text : text.replace("e+", "E");
     }
     if (abs <= 5e-11) return "0";
+    // A float of 7+ integer digits prints its shortest decimal form: 1030281.81, not toFixed's 1030281.8100000001 (TradingView r3).
+    const shortest = String(v);
+    if (!shortest.includes("e") && (shortest.split(".")[1] ?? "").length <= 10) return shortest === "-0" ? "0" : shortest;
     const fixed = v.toFixed(10);
     const trimmed = fixed.includes(".") ? fixed.replace(/0+$/, "").replace(/\.$/, "") : fixed;
     return trimmed === "-0" ? "0" : trimmed;
@@ -240,12 +251,52 @@ function defaultNumberFormat(v: number): string {
  */
 function format(template: any, args: any[]): string {
     const text = String(val(template));
-    return text.replace(/\{(\d+)(?:\s*,\s*([^,}]+))?(?:\s*,\s*([^}]+))?\}/g,
+    return text.replace(/\{(\d+)(?:\s*,\s*([^,}]+))?(?:\s*,([^}]+))?\}/g,
         (whole, index: string, _type: string | undefined, fmt: string | undefined) => {
             const i = Number(index);
             if (i < 0 || i >= args.length) return whole;
             const v = val(args[i]);
-            if (fmt !== undefined && typeof v === "number") return formatNumber(v, fmt.trim());
+            // PROTOTYPE: Java MessageFormat types. date/time render the number as a UTC instant (TradingView
+            // probe drawings-2026-12/strformat-date: same output on BINANCE:BTCUSDT and NASDAQ:AAPL; na -> epoch 0).
+            const ty = (_type ?? "").trim().toLowerCase();
+            if (ty === "date" || ty === "time") {
+                const ms = typeof v === "number" && Number.isFinite(v) ? v : 0;
+                const style = (fmt ?? "").trim();
+                const DATE: Record<string, string> = { "": "MMM d, yyyy", medium: "MMM d, yyyy", short: "M/d/yy", long: "MMMM d, yyyy", full: "EEEE, MMMM d, yyyy" };
+                // Java 20+ prints U+202F (narrow no-break space) before AM/PM in the styles; explicit patterns keep the ASCII space
+                // (TradingView probes drawings-2026-12/strformat-date, vprobe-drawings-2026-12 strfmt_v5/v6).
+                const TIME: Record<string, string> = { "": "h:mm:ss\u202Fa", medium: "h:mm:ss\u202Fa", short: "h:mm\u202Fa", long: "h:mm:ss\u202Fa 'UTC'", full: "h:mm:ss\u202Fa 'Coordinated Universal Time'" };
+                const table = ty === "date" ? DATE : TIME;
+                return formatTime(ms, table[style.toLowerCase()] ?? style, "Etc/UTC");
+            }
+            // Java ChoiceFormat: `limit#text` picks the last limit <= v, `limit<text` the last limit < v
+            // (probe vprobe-drawings-2026-12 strfmt_choice_v6: 1 -> "one", 5 -> "many").
+            if (ty === "choice" && typeof v === "number" && fmt !== undefined) {
+                let picked: string | undefined;
+                for (const part of fmt.split("|")) {
+                    const m = /^\s*(-?[\d.]+|-?∞)\s*([#<\u2264])([\s\S]*)$/.exec(part);
+                    if (!m) continue;
+                    const limit = m[1].endsWith("∞") ? (m[1][0] === "-" ? -Infinity : Infinity) : Number(m[1]);
+                    if (picked === undefined || (m[2] === "<" ? v > limit : v >= limit)) picked = m[3];   // below every limit: the first
+                }
+                if (picked === undefined) return fmt;
+                return picked;
+            }
+            if (ty === "number" && typeof v === "number" && fmt !== undefined) {
+                const kw = fmt.trim().toLowerCase();
+                // Java's NumberFormat.getIntegerInstance/getPercentInstance round HALF_EVEN (TV: 1234.5 -> "1,234",
+                // 2.5 -> "2", -0.005 -> "-0%"), unlike the pattern masks above.
+                const halfEven = (x: number) => { const f = Math.floor(x), d = x - f; const r = d > 0.5 || (d === 0.5 && f % 2 !== 0) ? f + 1 : f; return r === 0 && x < 0 ? -0 : r; };
+                const grouped = (x: number) => (Object.is(x, -0) || x < 0 ? "-" : "") + formatNumber(Math.abs(x), "#,##0");
+                if (kw === "integer") return grouped(halfEven(v));
+                // Java DecimalFormat prints NaN as "NaN" with no percent sign or currency symbol, like "integer" and a mask.
+                if (Number.isNaN(v) && (kw === "percent" || kw === "currency")) return "NaN";
+                if (kw === "percent") return grouped(halfEven(v * 100)) + "%";
+                if (kw === "currency") return v < 0 ? "-$" + formatNumber(-v, "#,##0.00") : "$" + formatNumber(v, "#,##0.00");
+            }
+            // The space after the comma belongs to the pattern (Java MessageFormat keeps it as a literal prefix):
+            // "{0, number, #.##}%" prints " 89.13%" (TradingView drawings-triage r1).
+            if (fmt !== undefined && typeof v === "number") return formatNumber(v, fmt);
             if (typeof v === "number") return defaultNumberFormat(v);
             return defaultString(v);
         });
@@ -279,30 +330,18 @@ const pad = (n: number, width: number): string => String(Math.abs(n)).padStart(w
 function zonedParts(ms: number, timezone?: string): {
   year: number; month: number; day: number;
   hour: number; minute: number; second: number; weekday: number; offset: number;
+  ms: number; zone?: string;
 } {
-  const zone = timezone && timezone.toUpperCase() !== "UTC" ? timezone : "UTC";
-  let local: Date;
-  try {
-    // The trick: format the instant in `zone` with an ISO-ish layout, then read
-    // it back as if it were UTC. The difference from the original instant IS
-    // the zone's offset at that moment.
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone: zone, hour12: false,
-      year: "numeric", month: "2-digit", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", second: "2-digit",
-    }).formatToParts(new Date(ms));
-    const get = (t: string) => Number(parts.find(p => p.type === t)?.value ?? 0);
-    // `hour12: false` renders midnight as 24 in some ICU versions.
-    const hour = get("hour") % 24;
-    local = new Date(Date.UTC(get("year"), get("month") - 1, get("day"), hour, get("minute"), get("second")));
-  } catch {
-    local = new Date(ms);
-  }
+  // PROTOTYPE: the calendar accessors' reader (zones.ts), which also knows "GMT+8"/"UTC-5"/"GMT+0530"
+  // (TradingView probe drawings-2026-12/tz-offsets): Intl alone rejected them and printed UTC.
+  const z = zonedFields(ms, timezone);
+  const local = new Date(Number.isFinite(z) ? z : ms);
   return {
     year: local.getUTCFullYear(), month: local.getUTCMonth() + 1, day: local.getUTCDate(),
     hour: local.getUTCHours(), minute: local.getUTCMinutes(), second: local.getUTCSeconds(),
     weekday: local.getUTCDay(),
     offset: Math.round((local.getTime() - ms) / 60000),
+    ms, zone: timezone,
   };
 }
 
@@ -321,6 +360,7 @@ function patternField(letter: string, count: number, p: ReturnType<typeof zonedP
     case "S": return pad(0, count);                       // sub-second: bars have none
     case "E": return count >= 4 ? DAY_NAMES[p.weekday] : DAY_NAMES[p.weekday].slice(0, 3);
     case "a": return p.hour < 12 ? "AM" : "PM";
+    case "z": return zoneDisplayName(p.zone, p.ms, count >= 4);
     case "Z": {
       const sign = p.offset < 0 ? "-" : "+";
       return `${sign}${pad(Math.trunc(Math.abs(p.offset) / 60), 2)}${pad(Math.abs(p.offset) % 60, 2)}`;
@@ -355,6 +395,22 @@ function formatTime(ms: number, format: string, timezone?: string): string {
     i += count;
   }
   return out;
+}
+
+/**
+ * `tonumber(string)` — v4's spelling of `str.tonumber`; na when the string is not a
+ * number. TradingView ran //@version=4 scripts calling it (parity set 2026-12:
+ * `tonumber(timeframe.period)` in a1aa446c81, 70107af107, 2c606af78c, 06079b8e9a).
+ * @returns float
+ */
+export function tonumber(string: any): number {
+    const v = val(string);
+    if (isNa(v)) return NaN;
+    if (typeof v === "number") return v;
+    const trimmed = String(v).trim();
+    if (trimmed === "") return NaN;
+    const n = Number(trimmed);
+    return Number.isNaN(n) ? NaN : n;
 }
 
 export const str = {
@@ -396,8 +452,17 @@ export const str = {
         const title = ctx?.enumTitle?.(v);
         if (title !== undefined) return title;
 
-        if (Array.isArray(v)) return `[${v.map(defaultString).join(", ")}]`;
         const isConst = format === CONST_DEFAULT;
+        // Each element as str.tostring prints that number alone: 1.0/3 is "0.3333333333", 2e5/3 "66666.6666666667",
+        // 1.2345e-11 "0" (TradingView, v5 and v6, probes _probes/r3a-2026-12 batch2 k-arrstr:
+        // "[0.3333333333, 66666.6666666667, 0, 123456789.12345679, -0.9486832981, 142857142857142.84, 5, NaN]").
+        if (Array.isArray(v)) {
+            freshArray(v);   // an array.slice view, as its source holds it now (_probes/r3rev2-2026-12/slice5, slice6)
+            const version = ctx?.profile?.version;
+            const one = (x: any) => typeof x === "number" && version !== undefined && version >= 4 && !Number.isNaN(x)
+                ? numberToString(x, version, false) : defaultString(x);
+            return `[${v.map(one).join(", ")}]`;
+        }
         if (format === undefined || format === null || isConst) {
             const version = ctx?.profile?.version;
             // v1–v3 were never probed: their one-argument `tostring` is
@@ -431,15 +496,7 @@ export const str = {
     },
 
     /** `str.tonumber(string)` — na (NaN) when the string is not a number. */
-    tonumber: (string: any): number => {
-        const v = val(string);
-        if (isNa(v)) return NaN;
-        if (typeof v === "number") return v;
-        const trimmed = String(v).trim();
-        if (trimmed === "") return NaN;
-        const n = Number(trimmed);
-        return Number.isNaN(n) ? NaN : n;
-    },
+    tonumber,
 
     /** `str.format(formatString, arg0, arg1, …)`. */
     format: (formatString: any, ...args: any[]): string => format(formatString, args),
@@ -517,8 +574,13 @@ export const str = {
      * which is the commonest thing anyone formats.
      */
     format_time: (ctx: Context, time: any, format: any = "yyyy-MM-dd'T'HH:mm:ssZ",
-                  timezone?: any): string =>
-        formatTime(Number(val(time)), text(format), timezone == null ? undefined : text(timezone)),
+                  timezone?: any): string => {
+        const zone = timezone == null ? undefined : text(timezone);
+        if (zone !== undefined && !isValidZone(zone)) {
+            throw new PineRuntimeError(zoneErrorMessage(zone, "str.format_time"), ctx.currentBarIndex);
+        }
+        return formatTime(Number(val(time)), text(format), zone);
+    },
 
     upper: (source: any): string => text(source).toUpperCase(),
     lower: (source: any): string => text(source).toLowerCase(),

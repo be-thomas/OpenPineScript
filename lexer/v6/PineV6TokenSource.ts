@@ -36,4 +36,4 @@
 import { PineV6Lexer } from "../../parser/v6/generated/PineV6Lexer.js";
 import { IndentTokenSource } from "../v1/IndentTokenSource.js";
 
-export class PineV6TokenSource extends IndentTokenSource(PineV6Lexer, { strictContinuation: true }) {}
+export class PineV6TokenSource extends IndentTokenSource(PineV6Lexer, { strictContinuation: true, trailingCommaEndsLine: true }) {}

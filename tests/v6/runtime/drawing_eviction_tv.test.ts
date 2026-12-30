@@ -17,8 +17,8 @@
  *     bar's own, oldest first.
  *
  * Every realtime tick re-runs the bar from its committed state, so the result
- * is the same on each tick. v4 and earlier were not probed and keep the plain
- * oldest-first cut.
+ * is the same on each tick. The live bar's load pass follows the realtime rule
+ * too, and v4 behaves the same (drawing_eviction_load_pass_tv.test.ts).
  */
 import { describe, it, expect } from "vitest";
 import { Session } from "../../../runtime/v1/session";
@@ -177,8 +177,8 @@ if barstate.isrealtime
   });
 });
 
-describe("v4 keeps the plain oldest-first cut", () => {
-  it("a var-held line is evicted like any other", () => {
+describe("v4 protects var-held drawings too (probe _probes/r2d-2026-12 gc-var-v4)", () => {
+  it("a var-held line is never evicted", () => {
     const src = `//@version=4\nstudy("gc", overlay = true, max_lines_count = 10)\n` +
       `var line l1 = na\n` +
       `if bar_index == 0\n    l1 := line.new(bar_index, 1, bar_index + 1, 1)\n` +
@@ -186,6 +186,6 @@ describe("v4 keeps the plain oldest-first cut", () => {
     const s = new Session();
     expect(s.compile(src).errors).toEqual([]);
     s.runHistory(bars);
-    expect(y1(s)).toEqual(range(100 + N - 12, 100 + N - 1));   // the sawtooth's twelve newest; the held line is gone
+    expect(y1(s)[0]).toBe(1);   // the held line survives every cut, as on TradingView (gc-var-v4)
   });
 });

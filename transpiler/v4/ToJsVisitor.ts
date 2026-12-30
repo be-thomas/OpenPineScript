@@ -28,9 +28,11 @@
  */
 import type { ParserRuleContext } from "antlr4ng";
 import type { PineVersion } from "../common/version";
+import { isColorExpression, unwrap, ruleName } from "../v6/rules";
 import { V3ToJsVisitor } from "../v3/ToJsVisitor";
+import { isConstIntLiteral } from "../v1/ToJsVisitor";
 import type { StdlibEntry } from "../../runtime/v1/stdlib/metadata";
-import { isProvablyFloat, isPlainNa, isConstNumber } from "../common/passes/TypeRules";
+import { isProvablyFloat, isPlainNa, isConstNumber, isIntLiteral } from "../common/passes/TypeRules";
 import { CONST_DEFAULT } from "../../runtime/v1/constDefault";
 import { V4_VIEW } from "../../runtime/v1/stdlib";
 import { V4_RENAMES } from "../../runtime/v1/stdlib/renames";
@@ -75,10 +77,25 @@ const INT_LENGTH_CALLS = new Set([
   "sma", "ema", "rma", "wma", "vwma", "hma", "highest", "lowest", "stdev", "rsi",
 ]);
 
+/** The "simple int" length slots of macd, dmi and tsi, by their v4 name: positional slot and keyword. */
+const SIMPLE_INT_LENGTH_SLOTS: Record<string, [number, string][]> = {
+  macd: [[1, "fastlen"], [2, "slowlen"], [3, "siglen"]],
+  dmi: [[0, "diLength"], [1, "adxSmoothing"]],
+  tsi: [[1, "short_length"], [2, "long_length"]],
+};
+
+/** The types v4's `na()` refuses (b1 t1_v4). */
+const NA_REFUSED_V4 = new Set(["table"]);
+
 export class V4ToJsVisitor extends V3ToJsVisitor {
   protected override readonly version: PineVersion = 4;
 
-  /** v4 onward keeps the lazy ternary (unprobed); see the v1 hook. */
+  /** TradingView's v4 wording, the same for the direct and the function form (vprobe-open2 ma_*_v4). */
+  protected override mutableSecurityMessage(_name: string, _viaFunction: boolean): string {
+    return "Cannot use a mutable variable as an argument of the security function.";
+  }
+
+  /** v4 onward: the ternary is lazy, except history bases in its branches (probes r4e6-2026-12 b2combo_v4..v6); see the v1 hook. */
   protected override ternaryRunsBothBranches(): boolean { return false; }
 
   // ── The §3a rename table ──────────────────────────────────────────────────
@@ -187,18 +204,29 @@ export class V4ToJsVisitor extends V3ToJsVisitor {
    */
   override visitVar_def(node: ParserRuleContext): string {
     const ctx = node as Var_defContext;
+    // v4 has no `const`/`simple`/`series` keyword in a declaration (TradingView, vprobe-plots2-2026-12 ce/q4a, q4b and
+    // vprobe-plots3-2026-12 ce/a4_series_*).
+    const qualifier = this.version === 4 ? ctx.type_qual?.() : null;
+    if (qualifier) {
+      throw this.err(qualifier, `'${qualifier.getText()}' is not a valid type keyword in variable declaration`);
+    }
     this.enforceDeclarationTypes(ctx);
     const persistence = this.persistenceOf(ctx);
     if (!persistence) return super.visitVar_def(ctx as any);
+    // `var p = plot(x)` plots x on every bar, as `p = plot(x)` does: only the plot id (the same on every bar)
+    // is what `var` keeps (TradingView probes r2s-2026-12 k18, v4-v6: the plot equals a plain plot(x) on all
+    // 1,372 bars, where running the initialiser on the first bar only left it na after bar 0).
+    if (/^plot\(/.test(ctx.arith_expr()?.getText?.() ?? "")) return super.visitVar_def(ctx as any);
 
     // The v3 guards still apply to the initialiser — `var s = nz(s[1])` is a
     // self-reference in v4 exactly as it is in v3.
     this.enforceNoSelfReference(ctx.id().getText(), ctx.arith_expr(), ctx);
 
-    const shadowed = this.shadowPending;
+    // A `var`/`varip` local of a name another block also declares is its own variable too, as a plain local is (v3).
+    const shadowed = this.shadowPending || this.clashesWithOtherBlock(ctx as any) || this.readsOuterBeforeDeclaration(ctx.id().getText(), ctx);
     this.shadowPending = false;
     let name = this.visit(ctx.id());
-    const value = this.visit(ctx.arith_expr());
+    const value = this.declaredStringNa(ctx as any) ?? this.visit(ctx.arith_expr());
     if (shadowed) name = this.shadowedName(ctx.id().getText(), name);
     const key = this.getLocId(ctx as SourceLocated);
     const ip = persistence === "varip" ? ", true" : "";
@@ -245,6 +273,7 @@ export class V4ToJsVisitor extends V3ToJsVisitor {
     const name = ctx.id().getText();
     const declared: string | null = (c.field_type?.() ?? c.type_name?.())?.getText() ?? null;
     const value = ctx.arith_expr();
+    if (declared === "string" && this.scopes.functionScoped.has(name)) this.localStrings.add(name);
 
     if (!declared && !c.decl_mod?.() && !c.type_qual?.() && isPlainNa(value)) {
       throw this.err(
@@ -253,8 +282,11 @@ export class V4ToJsVisitor extends V3ToJsVisitor {
       );
     }
 
-    if (declared !== "int") return;
-    if (isProvablyFloat(value, this.scopes)) throw this.err(ctx as SourceLocated, this.declaredIntMessage(name));
+    // An int literal with no type infers `int` (TradingView refuses `c = 89` then `c := close * 0 + 2` and `c += …`;
+    // vprobe-plots3-2026-12 ce2/e4..e6).
+    const inferredInt = !declared && !c.type_qual?.() && isIntLiteral(value);
+    if (declared !== "int" && !inferredInt) return;
+    if (declared === "int" && isProvablyFloat(value, this.scopes)) throw this.err(ctx as SourceLocated, this.declaredIntMessage(name));
     // Recorded for the `:=` check; a shadowed or function-local name is not.
     if (!this.scopes.functionScoped.has(name) && this.scopes.scopesOf.get(name)?.length === 1) {
       this.declaredInts.add(name);
@@ -282,6 +314,9 @@ export class V4ToJsVisitor extends V3ToJsVisitor {
     const bare = this.version === 4 ? callee : callee.startsWith("ta.") ? callee.slice(3) : null;
     if (!bare || !INT_LENGTH_CALLS.has(bare)) return;
     if (this.scopes.functions.has(callee)) return;
+    // v4's rsi(x, y) with a float y is its other overload, the two averages (TradingView compiles rsi(close, open),
+    // rsi(close, volume) and rsi(close, close * 0.5) at v4: _probes/r3rev-2026-12/ind r_v4).
+    if (bare === "rsi" && this.version === 4) return;
 
     const args = (ctx as any).fun_actual_args?.();
     const positional: any[] = args?.pos_args?.()?.children?.filter((x: any) => typeof x?.getChildCount === "function" && !x.symbol) ?? [];
@@ -347,11 +382,117 @@ export class V4ToJsVisitor extends V3ToJsVisitor {
     return node.getText();
   }
 
+  /**
+   * A float length to macd, dmi or tsi. TradingView (_probes/r4e8-2026-12/check, the compile endpoint, and b1, the chart):
+   * v5 and v6 refuse a literal float and an `input.float` value in any length slot ("'literal float' / 'input float'
+   * type was used but a 'simple int' is expected"); v4 refuses a literal float (b1 f_dmi1_v4, f_macd1_v4) and accepts
+   * a computed one (`len / 2` from input(25): r3rev-2026-12/ind m_v4, which then cuts it to its integer part).
+   */
+  protected enforceSimpleIntLengths(ctx: Fun_callContext): void {
+    const callee = ctx.id().getText();
+    const bare = this.version === 4 ? callee : callee.startsWith("ta.") ? callee.slice(3) : null;
+    const slots = bare ? SIMPLE_INT_LENGTH_SLOTS[bare] : undefined;
+    if (!slots || this.scopes.functions.has(callee)) return;
+    const args = (ctx as any).fun_actual_args?.();
+    const positional: any[] = args?.pos_args?.()?.children?.filter((x: any) => typeof x?.getChildCount === "function" && !x.symbol) ?? [];
+    const keywords: any[] = args?.kw_args?.()?.kw_arg?.() ?? [];
+    for (const [index, name] of slots) {
+      const arg = keywords.find((k: any) => k.id().getText() === name)?.arith_expr?.() ?? positional[index];
+      if (!arg) continue;
+      const text = String(arg.getText());
+      let kind: string | null = null;
+      if (/^\(*-?(?:\d+\.\d*|\.\d+|\d+[eE][+-]?\d+|\d+\.\d*[eE][+-]?\d+)\)*$/.test(text)) kind = "literal float";
+      else if (this.version >= 5 && /^[A-Za-z_]\w*$/.test(text) && this.isInputFloatName(text, ctx)) kind = "input float";
+      if (!kind) continue;
+      const shown = text.replace(/^\(+|\)+$/g, "");
+      if (this.version === 4) {
+        throw this.err(ctx as SourceLocated, `Cannot call '${callee}' with '${name}'=${kind}. The argument should be of type: integer`);
+      }
+      throw this.err(
+        arg,
+        this.version === 5
+          ? `Cannot call '${callee}' with argument '${name}'='${shown}'. An argument of '${kind}' type was used but a 'simple int' is expected.`
+          : `Cannot call "${callee}" with argument "${name}"="${shown}". An argument of "${kind}" type was used but a "simple int"  is expected.(CE10123)`,
+      );
+    }
+  }
+
+  /**
+   * A script-scope name declared once, never reassigned, whose whole initialiser is an `input.float(...)` call:
+   * `fast = input.float(1, "mode") > 0 ? 12 : 8` is an int, not an input float (PR #46 review).
+   */
+  private isInputFloatName(name: string, ctx: any): boolean {
+    if (this.scopes.functionScoped.has(name) || this.scopes.mutated.has(name)) return false;
+    if ((this.scopes.scopesOf.get(name)?.length ?? 1) > 1) return false;
+    let root = ctx; while (root.parent) root = root.parent;
+    const rule = (n: any, r: string): boolean => n?.constructor?.name === r;
+    let found = false;
+    const walk = (n: any): void => {
+      if (!n || found) return;
+      if (rule(n, "Fun_def_singlelineContext") || rule(n, "Fun_def_multilineContext")) return;
+      if (rule(n, "Var_defContext") && n.id?.()?.getText() === name) {
+        let e: any = n.arith_expr?.();
+        while (e && !rule(e, "Fun_callContext") && e.getChildCount?.() === 1) e = e.getChild(0);
+        found = rule(e, "Fun_callContext") && !e.call_suffix?.()?.length && e.id?.()?.getText() === "input.float";
+        return;
+      }
+      const count = n.getChildCount?.() ?? 0;
+      for (let i = 0; i < count && !found; i++) walk(n.getChild(i));
+    };
+    walk(root);
+    return found;
+  }
+
+  /**
+   * v4's `na(x)` takes a number: a table is refused (TradingView, _probes/r4e8-2026-12 b1 t1_v4: `var table t = na`
+   * then `na(t)`: "Cannot call 'na' with 'x'=series[table]. The argument should be of type: float"). v5 and v6
+   * compile it (t1_v5, t1_v6).
+   */
+  protected enforceNaArgumentType(ctx: Fun_callContext): void {
+    if (this.version !== 4 || ctx.id().getText() !== "na" || this.scopes.functions.has("na")) return;
+    const args = (ctx as any).fun_actual_args?.();
+    const positional: any[] = args?.pos_args?.()?.children?.filter((x: any) => typeof x?.getChildCount === "function" && !x.symbol) ?? [];
+    const keyword = (args?.kw_args?.()?.kw_arg?.() ?? []).find((k: any) => k.id().getText() === "x")?.arith_expr?.();
+    const arg = keyword ?? positional[0];
+    const name = arg ? String(arg.getText()) : "";
+    if (!/^[A-Za-z_]\w*$/.test(name) || this.scopes.functionScoped.has(name)) return;
+    if ((this.scopes.scopesOf.get(name)?.length ?? 1) > 1) return;
+    const type = this.scopes.staticTypes.get(name);
+    if (type && NA_REFUSED_V4.has(type)) {
+      throw this.err(ctx as SourceLocated, `Cannot call 'na' with 'x'=series[${type}]. The argument should be of type: float`);
+    }
+  }
+
   // `any`: the v1 base types its parameter with the v1 parser's context.
   override visitFun_call(ctx: any): string {
+    this.enforceNaArgumentType(ctx);
+    this.enforceSimpleIntLengths(ctx);
     this.enforceIntLengthArgument(ctx);
     this.enforceIntCoordinateArguments(ctx);
+    this.enforceInputStringDefault(ctx);
     return this.markConstTostring(ctx, super.visitFun_call(ctx as any));
+  }
+
+  /**
+   * `input(<colour>, "t", input.string)`: TradingView's v4 compiler refuses a colour default for a string input
+   * (probe c11_v4_colorvar; `input(GREEN, "c")` with no type is fine).
+   */
+  protected enforceInputStringDefault(ctx: any): void {
+    if (ctx.id().getText() !== "input" || this.userFunctions.has("input")) return;
+    const args = ctx.fun_actual_args?.();
+    const pos: any[] = args?.pos_args?.() ? this.positionalArgs(args.pos_args()) : [];
+    const kw: any[] = args?.kw_args?.()?.kw_arg?.() ?? [];
+    const kwValue = (n: string) => kw.find((k: any) => k.id().getText() === n)?.arith_expr?.();
+    const type = pos[2] ?? kwValue("type");
+    if (!type || type.getText() !== "input.string") return;
+    const defval = pos[0] ?? kwValue("defval");
+    if (!defval) return;
+    const n = unwrap(defval);
+    const init = ruleName(n) === "IdContext" ? this.scopes.inits.get(n.getText()) : null;
+    if (isColorExpression(defval) || (init && isColorExpression(init))) {
+      throw this.err(ctx,
+        `Type of 'defval' (literal color) is not compatible with the type of input being used (INPUT_STRING).`);
+    }
   }
 
   /**
@@ -425,6 +566,13 @@ export class V4ToJsVisitor extends V3ToJsVisitor {
     this.enforceDeclaredBeforeReassignment(ctx as any);
     const name = this.visit(ctx.id());
     const value = this.visit(ctx.arith_expr());
+    // A const int divided by a const int truncates, `/=` included (v5 `c = 89; c /= 2` is 44).
+    if (op === "/" && this.truncatesConstIntDivision()) {
+      const constName = (id: any): boolean => this.isConstIntName(id, new Set());
+      if (isConstIntLiteral(ctx.id(), constName) && isConstIntLiteral(ctx.arith_expr(), constName)) {
+        return `${name} = ctx.new_var("${this.seriesKey(name)}", Math.trunc(${name} / (${value})))`;
+      }
+    }
     return `${name} = ctx.new_var("${this.seriesKey(name)}", ${this.compoundValue(op, name, value)})`;
   }
 
@@ -465,7 +613,7 @@ export class V4ToJsVisitor extends V3ToJsVisitor {
     if (!nested) return super.emitElseBranch(ctx as any);
 
     const cond = this.visit(nested.ternary_expr());
-    let out = `if (ctx.truthy(${cond})) ${this.visit(nested.stmts_block(0))}`;
+    let out = `if (ctx.truthy(${cond})) ${this.visitChainBlock(nested.stmts_block(0))}`;
     const alternative = this.emitElseBranch(nested);
     if (alternative !== null) out += ` else ${alternative}`;
     return out;
@@ -517,6 +665,22 @@ export class V4ToJsVisitor extends V3ToJsVisitor {
       if (arity !== null) return arity;
     }
     return null;
+  }
+
+  protected override tupleArgumentCallHasArguments(node: ParserRuleContext): boolean {
+    if (this.version < 5) return false;
+    const args = (node as Fun_callContext).fun_actual_args();
+    const third = args?.pos_args()?.pos_arg()?.[2] ?? (args?.kw_args()?.kw_arg() ?? []).find(k => k.id().getText() === "expression");
+    const call = this.soleCall((third as any)?.arith_expr?.());
+    const given = call?.fun_actual_args?.();
+    return !!given && ((given.pos_args()?.pos_arg()?.length ?? 0) + (given.kw_args()?.kw_arg()?.length ?? 0)) > 0;
+  }
+
+  protected override tupleArgumentFunction(node: ParserRuleContext): string | null {
+    const args = (node as Fun_callContext).fun_actual_args();
+    const third = args?.pos_args()?.pos_arg()?.[2] ?? (args?.kw_args()?.kw_arg() ?? []).find(k => k.id().getText() === "expression");
+    const call = this.soleCall((third as any)?.arith_expr?.());
+    return call ? call.id().getText() : null;
   }
 
   /**

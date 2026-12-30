@@ -145,8 +145,9 @@ describe("the timezone argument", () => {
     expect(read(`x = hour(${T})\n`, T)).toBe(13);
   });
 
-  it("an unknown zone reads as UTC rather than raising", () => {
-    expect(read(`x = hour(${T}, "Nowhere/Atall")\n`, T)).toBe(13);
+  it("an unknown zone raises, as TradingView's RE10133 does", () => {
+    // Was: "reads as UTC". TradingView (vprobe-drawings-2026-12 b2-out tzbad_5, tzbadfn_hour) refuses it at run time.
+    expect(() => read(`x = hour(${T}, "Nowhere/Atall")\n`, T)).toThrow(/Incorrect `timezone` value for the hour\(\) function/);
   });
 
   it("binds by keyword as well as by position", () => {

@@ -67,7 +67,10 @@ describe("reserved words", () => {
   for (const word of RESERVED) {
     it(`${word} cannot be a variable name`, () => {
       expect(() => compileScript(`${HEAD}${word} = 5\n`))
-        .toThrow(new RegExp(`'${word}' is a reserved word in Pine Script v5`));
+        .toThrow(word === "do"
+          // TradingView (probe c8_v5_do_var): `do` is refused as a declared name with its own text.
+          ? /'do' cannot be used as a variable or function name\./
+          : new RegExp(`'${word}' is a reserved word in Pine Script v5`));
     });
   }
 
@@ -230,8 +233,8 @@ describe("typed collection constructors", () => {
     expect(value(`${HEAD}a = array.new<float>(3)\ns = array.size(a)\n`, "s")).toBe(3);
   });
 
-  it("array.new<int> too", () => {
-    expect(value(`${HEAD}a = array.new<int>(2)\nv = array.get(a, 0)\n`, "v")).toBe(0);
+  it("array.new<int> too (na-filled, TradingView probe r4e4-2026-12 arr)", () => {
+    expect(value(`${HEAD}a = array.new<int>(2)\nv = array.get(a, 0)\n`, "v")).toBeNaN();
   });
 
   it("array.new without a type argument is refused, not guessed at", () => {
@@ -301,7 +304,9 @@ describe("request.security", () => {
     for (const version of [3, 4]) {
       expect(() => compileScript(
         `//@version=${version}\nstudy("t")\ns = close\ns := s * 2\nx = security("AAPL", "D", s)\n`,
-      ), `v${version}`).toThrow(/cannot use mutable variable 's'/);
+      ), `v${version}`).toThrow(version === 3
+        ? /Cannot use mutable variable as an argument for security function!/
+        : /Cannot use a mutable variable as an argument of the security function\./);
     }
   });
 
@@ -361,7 +366,8 @@ describe("the v5 declaration keywords are keywords now", () => {
 
 describe("the v5-only namespaces are refused at v4", () => {
   for (const [ns, body] of [
-    ["str", 'x = str.length("ab")'],
+    // `str.length` is v4 on TradingView (vprobe-drawings-2026-12 v4_strlen), so another member stands for the namespace.
+    ["str", 'x = str.upper("ab")'],
     ["log", 'log.info("x")'],
     ["matrix", "m = matrix.new(1, 1)"],
     ["map", "m = map.new()"],

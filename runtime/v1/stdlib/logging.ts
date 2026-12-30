@@ -45,6 +45,8 @@ function render(message: any, args: any[]): string {
 }
 
 function emit(ctx: Context, level: LogEntry["level"], message: any, args: any[]): void {
+    // An imported library's demo (its own top-level code) logs nothing in the importer.
+    if (ctx.inLibraryTopLevel()) return;
     ctx.logs.push({
         level,
         message: render(message, args),

@@ -58,12 +58,12 @@ describe("timeframe strings resolutionStart could not read", () => {
   });
 
   it("\"2W\" groups two weeks rather than one", () => {
-    // Weeks are counted from the Monday before the epoch — the same origin
-    // runtime/v1/timeframes.ts gives `request.security`'s weekly bars, so the
-    // two agree. 2026-01-08 is in the fortnight starting Monday 2025-12-29.
+    // Fortnights count from the year's first Monday, the origin `request.security` and
+    // `timeframe.change` use (TradingView, BINANCE:BTCUSDT 1D: time("2W") on 2026-01-08 is
+    // 2026-01-05; the fortnight of 2025-12-22 ends at 2026-01-05, the year's first Monday).
     const t = Date.UTC(2026, 0, 8, 12);
     expect(at('x = time("W")\n', t, "60")).toBe(Date.UTC(2026, 0, 5));
-    expect(at('x = time("2W")\n', t, "60")).toBe(Date.UTC(2025, 11, 29));
+    expect(at('x = time("2W")\n', t, "60")).toBe(Date.UTC(2026, 0, 5));
   });
 });
 

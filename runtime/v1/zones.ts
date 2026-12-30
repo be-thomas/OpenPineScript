@@ -111,12 +111,34 @@ function isUtc(zone: string | undefined): boolean {
  * one at the ANSWER, not at the guess, and near a daylight-saving boundary
  * those differ by an hour. One correction is enough for every real zone.
  */
+/** Date.UTC's arithmetic without its range limit (days from 1970-01-01 on the proleptic Gregorian calendar). */
+function civilUtc(year: number, month: number, day: number, hour: number, minute: number, second: number): number {
+    let y = year + Math.floor((month - 1) / 12);
+    const m = (((month - 1) % 12) + 12) % 12 + 1;
+    y -= m <= 2 ? 1 : 0;
+    const era = Math.floor(y / 400);
+    const yoe = y - era * 400;
+    const doy = Math.floor((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5);
+    const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+    const days = era * 146097 + doe - 719468 + (day - 1);
+    return ((days * 24 + hour) * 60 + minute) * 60000 + second * 1000;
+}
+
 export function utcFromZoned(
     year: number, month: number, day: number,
     hour: number, minute: number, second: number,
     zone: string | undefined,
 ): number {
-    const naive = Date.UTC(year, month - 1, day, hour, minute, second);
+    let naive = Date.UTC(year, month - 1, day, hour, minute, second);
+    // Past JavaScript's Date range (|t| > 8.64e15 ms, year 275760) Date.UTC is NaN; TradingView still
+    // answers: `timestamp(77777777, 11, 15, 0, 0)` as a backtest stop date leaves every bar inside
+    // the window (ed7a41ba / 1fe19645: 1338 and 825 trades). Count the days on the proleptic calendar.
+    if (!Number.isFinite(naive) && [year, month, day, hour, minute, second].every(Number.isFinite)) {
+        naive = civilUtc(year, month, day, hour, minute, second);
+        if (isUtc(zone)) return naive;
+        const fixed0 = fixedOffsetMinutes(zone);
+        return fixed0 !== null ? naive - fixed0 * 60000 : naive;
+    }
     if (isUtc(zone)) return naive;
 
     const fixed = fixedOffsetMinutes(zone);
@@ -148,3 +170,94 @@ export function zonedFields(ms: number, zone: string | undefined): number {
 
     return asIfUtc(ms, zone);
 }
+
+/**
+ * Is `zone` a spelling TradingView accepts? "UTC" / "GMT" with an optional
+ * signed offset (`GMT+8`, `UTC-5`, `GMT+0530`, `UTC+5:30`), or an IANA name in
+ * its own case (`America/New_York`). TradingView raises RE10133 for `gmt+8`,
+ * `utc`, `+08:00`, `EST`, `asia/kolkata`, `Foo/Bar` and `""` (probe
+ * vprobe-drawings-2026-12 tzbad_*, tzbadfn_*), where `Intl` would read most of
+ * them or fall back to UTC.
+ */
+const validZones = new Map<string, boolean>();
+
+const OFFSET_ZONE = /^(?:UTC|GMT)(?:[+-]\d{1,2}(?::?\d{2})?)?$/;
+
+/**
+ * The zone IDs without a slash that TradingView also accepts: Java's `ZoneId` names (the
+ * tz database's backward-compatible and System V ones), in their own case. TradingView probe
+ * fx1-2026-12/e3-tz (v6, and v4/v5 for CET and GB): `time()` and `hour()` take CET, EET,
+ * EST5EDT, UCT, Universal, GMT0, Singapore, WET, GB, Japan, ROK, Zulu, Greenwich, MET and
+ * NZ-CHAT with their tz database offsets, and raise RE10133 for `cet`, `EST`, `MST` and `HST`
+ * (Java lists those three only as short IDs, not as zone IDs).
+ */
+const JAVA_SHORT_ZONES = new Set([
+    "CET", "CST6CDT", "Cuba", "EET", "EST5EDT", "Egypt", "Eire", "GB", "GB-Eire", "GMT0", "Greenwich",
+    "Hongkong", "Iceland", "Iran", "Israel", "Jamaica", "Japan", "Kwajalein", "Libya", "MET", "MST7MDT",
+    "NZ", "NZ-CHAT", "Navajo", "PRC", "PST8PDT", "Poland", "Portugal", "ROC", "ROK", "Singapore", "Turkey",
+    "UCT", "Universal", "W-SU", "WET", "Zulu",
+]);
+
+export function isValidZone(zone: string): boolean {
+    let ok = validZones.get(zone);
+    if (ok === undefined) {
+        ok = OFFSET_ZONE.test(zone) || JAVA_SHORT_ZONES.has(zone) || isIanaName(zone);
+        validZones.set(zone, ok);
+    }
+    return ok;
+}
+
+/** TradingView's RE10133 text for a zone `isValidZone` refuses, raised by the function that took it. */
+export function zoneErrorMessage(zone: string, fn: string): string {
+    return `Incorrect \`timezone\` value for the ${fn}() function: "${zone}". The value must be a string in either UTC/GMT notation `
+        + `(e.g. "UTC-5", "GMT+0530") or an IANA time zone database name (e.g. "America/New_York").`;
+}
+
+function isIanaName(zone: string): boolean {
+    if (!zone.includes("/")) return false;
+    let resolved: string;
+    try {
+        resolved = new Intl.DateTimeFormat("en-US", { timeZone: zone }).resolvedOptions().timeZone;
+    } catch {
+        return false;   // unknown zone
+    }
+    // ICU matches names without regard to case and reports the canonical one: the same
+    // name in other letters (`asia/kolkata`, `AMERICA/NEW_YORK`) is not an IANA name.
+    if (resolved === zone) return true;
+    if (resolved.toLowerCase() === zone.toLowerCase()) return false;
+    // An alias (`Etc/UTC` for `UTC`, `Asia/Kolkata` for `Asia/Calcutta`) keeps its own spelling.
+    return /^[A-Z][a-z]+\/[A-Z]/.test(zone) || /^Etc\/[A-Z]/.test(zone);
+}
+
+/**
+ * The name `z` / `zzzz` print for `zone`, as Java's SimpleDateFormat does
+ * (probe vprobe-drawings-2026-12 fmtz_v5/v6). Fixed offsets are `GMT±HH:MM` at
+ * both widths; "UTC" and "GMT" are Greenwich Mean Time; IANA zones use the
+ * platform's long name and a short abbreviation (EST, IST) where there is one.
+ */
+export function zoneDisplayName(zone: string | undefined, ms: number, long: boolean): string {
+    const fixed = zone === undefined ? 0 : OFFSET_ZONE.test(zone) ? fixedOffsetMinutes(zone) : null;
+    if (fixed === 0) return long ? "Greenwich Mean Time" : "GMT";
+    if (fixed !== null) {
+        const a = Math.abs(fixed);
+        return `GMT${fixed < 0 ? "-" : "+"}${String(Math.floor(a / 60)).padStart(2, "0")}:${String(a % 60).padStart(2, "0")}`;
+    }
+    try {
+        const name = (style: "long" | "short") => new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: style })
+            .formatToParts(new Date(ms)).find(p => p.type === "timeZoneName")?.value ?? "";
+        if (long) return name("long");
+        const short = name("short");
+        // Java prints an abbreviation where the zone has one; ICU's English short names are
+        // the American ones, and `GMT+5:30` for the rest.
+        return /^[A-Z]{2,5}$/.test(short) ? short : (JAVA_ABBREVIATIONS[zone!] ?? short);
+    } catch {
+        return long ? "Greenwich Mean Time" : "GMT";
+    }
+}
+
+const JAVA_ABBREVIATIONS: Record<string, string> = {
+    "Asia/Kolkata": "IST", "Asia/Calcutta": "IST", "Asia/Tokyo": "JST", "Asia/Shanghai": "CST",
+    "Asia/Hong_Kong": "HKT", "Asia/Singapore": "SGT", "Asia/Seoul": "KST", "Australia/Sydney": "AEDT",
+    "Europe/London": "GMT", "Europe/Paris": "CET", "Europe/Berlin": "CET", "Europe/Madrid": "CET",
+    "Europe/Rome": "CET", "Europe/Zurich": "CET", "Europe/Moscow": "MSK",
+};

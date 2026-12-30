@@ -50,10 +50,12 @@ describe("strategy currency conversion", () => {
   it("books each closed trade at its exit bar's rate, the entry commission at its entry bar's", () => {
     const { ctx } = run("currency.USD", "USDT", RATES);
     // first: entered on bar 1 (rate 1), closed on bar 3 (rate 2); second: bar 5 (2.5) to bar 7 (3)
-    expect(ctx.trades.map((t: any) => t.pnl)).toEqual([(20 - 1) * 2 - 1 * 1, (20 - 1) * 3 - 1 * 2.5]);
-    expect(ctx.trades.map((t: any) => t.commission)).toEqual([2 + 1, 3 + 2.5]);
-    expect(ctx.netProfitSum).toBeCloseTo(37 + 54.5, 9);
-    expect(ctx.cash - ctx.initialCapital).toBeCloseTo(37 + 54.5, 9);
+    // A cash commission is in the strategy's currency already: 1 USD a side, not converted (TradingView,
+    // cash_per_contract 0.62 x 8 on BINANCE:BTCUSDT with currency USD books 9.92 USD on each of 924 trades).
+    expect(ctx.trades.map((t: any) => t.pnl)).toEqual([20 * 2 - 2, 20 * 3 - 2]);
+    expect(ctx.trades.map((t: any) => t.commission)).toEqual([2, 2]);
+    expect(ctx.netProfitSum).toBeCloseTo(38 + 58, 9);
+    expect(ctx.cash - ctx.initialCapital).toBeCloseTo(38 + 58, 9);
   });
 
   it("keeps one series per (from, to) pair: a second call replaces the first", () => {

@@ -20,6 +20,7 @@ import { compile, Context } from "./index";
 import { paletteColor } from "./palette";
 import { specSeconds } from "./timeframes";
 import { requestKey } from "./stdlib/request";
+import { tvSymbolSearch } from "./symbolSearch";
 import type { Context as Ctx, PineLocation, PlotData, ScriptMeta, SecurityCandle, Drawing, LogEntry, AlertEntry, AlertConditionDecl, Position, InputDef, Trade, EquityPoint } from "./context";
 
 // ─── Wire contract (mirrors ui-engine-control-protocol §5) ─────────────────────
@@ -387,11 +388,11 @@ function plotToSeries(id: string, entries: (PlotData | null)[], meta: ScriptMeta
         if (d.type === "candle") {
             if (!(finite(d.open) && finite(d.high) && finite(d.low) && finite(d.close))) return null;
             if (hiddenPoint(d)) {
-                // An na body with a wick or border colour still draws the candle (its outline), and TradingView
-                // exports its OHLC (n128: plotcandle(..., maincol = na, wickcolor = bordercolor = secondcol)).
-                // The body is transparent; only a candle with nothing to draw is a gap.
-                const shownColor = (c: any) => typeof c === "string" && c !== "";
-                if (!shownColor((d as any).wickcolor) && !shownColor((d as any).bordercolor)) return null;
+                // An na body keeps its OHLC: TradingView exports the values with an na colour, whether a wick or
+                // border colour still draws the outline (n128: plotcandle(..., maincol = na, wickcolor = bordercolor
+                // = secondcol)) or nothing is drawn at all: plotcandle with color, wickcolor and bordercolor all na,
+                // plotcandle with only color na, and plotbar with color na, in v4, v5 and v6 (probe
+                // _probes/r4e7-2026-12/pc1, 246 of 246 such bars). The body is transparent.
                 return { open: d.open, high: d.high, low: d.low, close: d.close, color: "#00000000" };
             }
             const c = pointColor(d);
@@ -643,7 +644,7 @@ export function buildPerformance(ctx: Ctx): Performance | null {
     // loss (and so its net profit and profit factor): with an open trade the report's gross
     // loss exceeds the closed trades' losses by exactly that entry commission (captures n5,
     // n12, n15, n23, n55, n67, n95).
-    const openFee = ctx.position.size === 0 ? 0 : ctx.position.entryCommission ?? 0;
+    const openFee = ctx.openEntryCommission();
     if (openFee > 0) {
         for (const col of [all, ctx.position.size > 0 ? long : short]) {
             col.grossLoss += openFee;
@@ -740,12 +741,12 @@ export function buildRenderModel(ctx: Ctx, pad = 0): Omit<SimResult, "protocolVe
         equity: ctx.equityCurve.slice(),
         // Creation order, which is the order a host should draw them in: a
         // later drawing overlaps an earlier one on TradingView too.
-        drawings: [...ctx.drawings.values()].map((d) => (pad > 0 ? withChartIndices(d, pad) : d)),
+        drawings: [...ctx.drawings.values()].filter((d) => !d.libraryDemo).map((d) => (pad > 0 ? withChartIndices(d, pad) : d)),
         logs: pad > 0 ? ctx.logs.map((l) => ({ ...l, bar: l.bar + pad })) : ctx.logs.slice(),
         alerts: pad > 0 ? ctx.alerts.map((a) => ({ ...a, bar: a.bar + pad })) : ctx.alerts.slice(),
         alertConditions: [...ctx.alertConditions.values()],
         droppedArguments: [...ctx.droppedArguments],
-        derivedRequests: [...ctx.derivedSecurities],
+        derivedRequests: [...ctx.derivedSecurities].sort(),
     };
 }
 
@@ -902,7 +903,9 @@ function validateChart(chart: ChartSettings): void {
 
 function applyChart(ctx: Ctx, chart: ChartSettings | null): void {
     if (!chart) return;
-    ctx.resolution = chart.timeframe;
+    // "1D"/"1W"/"1M" is the same chart as "D"/"W"/"M": keep the canonical spelling
+    // (v5 timeframe.period is "D" on a daily chart; v6 adds the 1 back).
+    ctx.resolution = chart.timeframe.replace(/^1([DWM])$/, "$1");
     const { timeframe: _tf, ...info } = chart;
     ctx.provideSymbolInfo(info);
 }
@@ -961,12 +964,21 @@ export class Session {
         } catch (e) {
             return { protocolVersion: PROTOCOL_VERSION, engineVersion: ENGINE_VERSION, meta: null, inputs: [], properties: [], errors: toEngineErrors(e) };
         }
+        // Nothing but comments and a version line. TradingView: "Script doesn't
+        // contain any statements" (compile checks, v5 and v6). Compiling it
+        // without an error left runHistory to throw "compile() first".
+        if (!js.trim()) {
+            this.js = null;
+            return { protocolVersion: PROTOCOL_VERSION, engineVersion: ENGINE_VERSION, meta: null, inputs: [], properties: [], errors: [{ phase: "transpile", message: "Script doesn't contain any statements" + noVersionHint(source), severity: "error" }] };
+        }
 
         const ctx = new Context(this.profile);
+        ctx.symbolResolver = this.runResolver();
         applyChart(ctx, this.chart);
         Object.assign(ctx.propertyOverrides, this.propertyValues);
         // The dry bar runs the script, so `request.currency_rate` must find its series.
         for (const r of this.currencyRates) ctx.provideRequestData("currency_rate", requestKey([r.from, r.to]), r.samples);
+        for (const r of this.requestData.values()) ctx.provideRequestData(r.kind, r.key, r.samples);
         let exec: () => void;
         try {
             exec = compile(js, ctx, Object.create(null));
@@ -984,6 +996,20 @@ export class Session {
             // about the script itself (a built-in this engine lacks, a name this
             // version bans), which is the transpiler's kind and stays one.
             const phase = (e as any)?.compileTime === true ? "transpile" as const : "runtime" as const;
+            // A run-time error on the dry bar is the dry bar's own: its made-up
+            // candle (every price 1, so high - low = 0) divides by zero where no
+            // real bar does, and an index computed from it is NaN. TradingView
+            // has no such bar; whatever the script does on a real bar, runHistory
+            // reports there, at that bar. Only a script that never declared
+            // itself stops here.
+            if (phase === "runtime" && ctx.scriptMeta) {
+                this.js = js; this.meta = ctx.scriptMeta;
+                return {
+                    protocolVersion: PROTOCOL_VERSION, engineVersion: ENGINE_VERSION, meta: ctx.scriptMeta,
+                    inputs: ctx.inputDefs.map((d) => toInputView(d, ctx.userInputs)),
+                    properties: propertyViews(ctx), errors: [],
+                };
+            }
             // A script with no version line was read as v1, and what the dry bar
             // found missing is very likely only that.
             const hint = phase === "transpile" ? noVersionHint(source) : "";
@@ -1029,6 +1055,44 @@ export class Session {
 
     private visibleRange: { left: number; right: number } | null = null;
 
+    /**
+     * TradingView's cap on the orders a strategy before v6 may fill (RE10138 "Maximum number of
+     * orders (N) was reached."). It depends on the TradingView plan: 9000 by default.
+     */
+    setOrderLimit(n: number | undefined): void { this.orderLimit = n; }
+    private orderLimit: number | undefined = undefined;
+
+    /**
+     * Qualifies a bare symbol default: `input.symbol("BTCUSDT")` and v1-v4 `input(type = symbol)`.
+     * TradingView replaces such a default, when the script is added, with the full ticker of its own
+     * symbol search's top hit (`BTCUSDT` -> `BINANCE:BTCUSDT`) whatever the chart's exchange, so only the
+     * host can answer. Return undefined to keep the default as written. A default that already has an
+     * exchange, or is empty, is never passed to it. Without a resolver (and without
+     * `setTradingViewSymbols(true)`) every default stays as written. `undefined` removes it.
+     */
+    setSymbolResolver(fn: ((bare: string) => string | undefined) | undefined): void { this.symbolResolver = fn; }
+    private symbolResolver: ((bare: string) => string | undefined) | undefined = undefined;
+
+    /**
+     * Opt in to the symbol tables measured on TradingView (`./symbolSearch`) for a host whose data comes from
+     * TradingView and is named as TradingView names it: a bare default becomes the search's top hit (`SPY` ->
+     * `BATS:SPY`), and some defaults that have an exchange become the feed the measuring account read
+     * (`NASDAQ:AAPL` -> `BATS:AAPL`, `NSE:NIFTY` -> `NSE_DLY:NIFTY`). Off by default: other hosts serve the names as
+     * written (PR #46 review: Zeal Terminal cannot fetch `NSE_DLY:` or `BATS:` symbols). A host resolver
+     * (`setSymbolResolver`) takes precedence for bare defaults. Either way a default equal to the chart's own symbol
+     * stays as written, and a request of a replaced default asks the host for the symbol as the script wrote it.
+     * The CLI's `--tradingview-symbols` flag turns it on.
+     */
+    setTradingViewSymbols(on: boolean): void { this.tvSymbols = on; }
+    private tvSymbols = false;
+
+    /** The resolver a run's Context gets: the host's for bare defaults, else the TradingView tables when opted in. */
+    private runResolver(): ((symbol: string) => string | undefined) | undefined {
+        const host = this.symbolResolver;
+        if (host) return this.tvSymbols ? (d) => (d.includes(":") ? tvSymbolSearch(d) : host(d) ?? undefined) : (d) => (d.includes(":") ? undefined : host(d));
+        return this.tvSymbols ? tvSymbolSearch : undefined;
+    }
+
     setProperties(values: Record<string, any>): void {
         Object.assign(this.propertyValues, values);
     }
@@ -1047,6 +1111,24 @@ export class Session {
         if (i >= 0) this.currencyRates[i] = { from, to, samples };
         else this.currencyRates.push({ from, to, samples });
         if (this.ctx) this.ctx.provideRequestData("currency_rate", requestKey([from, to]), samples);
+    }
+
+    private requestData: Map<string, { kind: string; key: string; samples: Array<{ time: number; value: number }> }> = new Map();
+
+    /**
+     * Supplies one non-price request series: what `request.financial`,
+     * `.dividends`, `.splits`, `.earnings`, `.economic`, `.quandl`, `.seed` (or
+     * `.currency_rate`) answer. `kind` is the function's name ("financial"),
+     * `key` the call's series-selecting arguments joined by `|`, as the engine's
+     * refusal message names it ("NASDAQ:AAPL|TOTAL_REVENUE|FQ"). `samples` are
+     * `{ time, value }` with `time` in UNIX ms: each value holds from that bar
+     * until the next sample, `na` before the first. A second call with the same
+     * kind and key replaces the first. Kept across `compile()` / `runHistory()`
+     * like `provideCurrencyRate`.
+     */
+    provideRequestData(kind: string, key: string, samples: Array<{ time: number; value: number }>): void {
+        this.requestData.set(`${kind}::${key}`, { kind, key, samples });
+        if (this.ctx) this.ctx.provideRequestData(kind, key, samples);
     }
 
     provideData(symbol: string, resolution: string, candles: SecurityCandle[]): void {
@@ -1079,6 +1161,8 @@ export class Session {
         // rollback_snapshot_work.test.ts.
         const repeating = new Set<string>();
         this.seriesLimitSeed = new Map();
+        this.ltfShortSeed = new Set();
+        this.chartDepthSeed = undefined;
         for (let attempt = 0; ; attempt++) {
             const result = this.runHistoryOnce(candles, opts, attempt < 4 ? repeating : null);
             if (result) return result;
@@ -1090,6 +1174,12 @@ export class Session {
      * changing the depth another had read; the next pass starts with them (see `Context.securityFirstBar`).
      */
     private seriesLimitSeed = new Map<string, Map<string, number>>();
+    /** `indicator(calc_bars_count = N)` from this N on runs N closed bars before a live bar (see `runHistoryOnce`). */
+    public static CBC_LIVE_EXCLUDED = 10_000;
+    /** Lower-timeframe data sets a pass found shortened after another request had read them (`Context.ltfShort`). */
+    private ltfShortSeed = new Set<string>();
+    /** The chart's depth set by its own symbol and timeframe's requests (`Context.chartRequestDepth`), learned by a pass. */
+    private chartDepthSeed: number | undefined = undefined;
 
     /** One pass of `runHistory`; null when it must start over (see there). */
     private runHistoryOnce(allCandles: Candle[], opts: RunOptions, repeating: Set<string> | null): SimResult | null {
@@ -1098,19 +1188,31 @@ export class Session {
         // only. The first of them is bar_index 0, where `var` initialises
         // (TradingView capture, popular-author batch 2026-11-21, v6). Its plots are
         // padded with na over the bars before, so they stay aligned to the chart.
-        const cbc = this.meta?.calc_bars_count;
+        // A request of the chart's own symbol and timeframe with `calc_bars_count = N` limits the chart the same
+        // way: the two share one data set. TradingView probe r3m-2026-12/I3 (BINANCE:BTCUSDT 1h, v5 and v6):
+        // request.security(syminfo.tickerid, "60", close, calc_bars_count = 800) leaves the chart 800 bars, the live
+        // one included, bar_index 0 on the first.
+        const own = this.meta?.calc_bars_count;
+        const cbc = this.chartDepthSeed !== undefined ? Math.min(own ?? Infinity, this.chartDepthSeed) : own;
         // The live bar that follows the history (`realtimeFollows`) is one of the N:
         // TradingView probe P3 (calc_bars_count = 50, realtime chart) has bar_index 0
         // on the 49th closed bar from the end and 49 on the live bar.
         // A strategy's N are all closed bars: TradingView capture n51 (strategy,
         // calc_bars_count = 5000, realtime chart) has bar_index 0 on the 5000th
         // closed bar from the end (its logged pivot indices name those bars).
-        const cbcHist = cbc !== undefined && opts.realtimeFollows && this.meta?.kind !== "strategy" ? Math.max(1, cbc - 1) : cbc;
+        // From N = 10,000 on, the live bar is not one of them: TradingView probes r4e4-2026-12 cbc/cbc2/cbc3
+        // (BINANCE:BTCUSDT 1h, live chart, v5 and v6): N = 50, 5000, 5500, 7500, 9000, 9999 have bar_index N - 1
+        // on the live bar; N = 10000, 10001, 12000, 15000 have N (N closed bars, then the live one).
+        const liveInN = cbc !== undefined && !(cbc === own && cbc >= Session.CBC_LIVE_EXCLUDED);
+        const cbcHist = cbc !== undefined && opts.realtimeFollows && this.meta?.kind !== "strategy" && liveInN ? Math.max(1, cbc - 1) : cbc;
         const skipped = cbcHist !== undefined && cbcHist < allCandles.length ? allCandles.length - cbcHist : 0;
         const candles = skipped > 0 ? allCandles.slice(skipped) : allCandles;
         const ctx = new Context(this.profile);
         ctx.repeatingSites = repeating;
+        ctx.orderLimit = this.orderLimit;
+        ctx.symbolResolver = this.runResolver();
         for (const [k, v] of this.seriesLimitSeed) ctx.seriesLimits.set(k, new Map(v));
+        for (const k of this.ltfShortSeed) ctx.ltfShort.add(k);
         applyChart(ctx, this.chart);
         const exec = compile(this.js, ctx, Object.create(null));
         Object.assign(ctx.userInputs, this.inputValues);
@@ -1119,6 +1221,7 @@ export class Session {
         if (this.visibleRange) ctx.provideVisibleRange(this.visibleRange.left, this.visibleRange.right);
         for (const s of this.securities) ctx.provideSecurityData(s.symbol, s.resolution, s.candles);
         for (const r of this.currencyRates) ctx.provideRequestData("currency_rate", requestKey([r.from, r.to]), r.samples);
+        for (const r of this.requestData.values()) ctx.provideRequestData(r.kind, r.key, r.samples);
         // `last_bar_index` / `last_bar_time` are documented as known from the
         // first bar, and only the caller knows how long the run is.
         if (candles.length > 0) {
@@ -1165,8 +1268,20 @@ export class Session {
             errors.push(...toEngineErrors({ ...(e as any), message: (e as any)?.message }).map((x) => ({
                 ...x, phase: "runtime" as const, bar })));
         }
-        if (ctx.seriesLimitsChanged) {
+        const chartDepth = ctx.chartRequestDepth !== undefined && Number.isFinite(ctx.chartRequestDepth) ? ctx.chartRequestDepth : undefined;
+        // Learned once: a pass on the shortened chart that no longer meets the request keeps it.
+        let depthNews = chartDepth !== undefined && this.chartDepthSeed === undefined;
+        if (depthNews) {
+            // A depth that does not shorten what this pass ran (the chart has no more bars than it) leaves the next
+            // pass the same as this one: kept, without running the history again (PR #45 review: about 1.8x).
+            const next = Math.min(own ?? Infinity, chartDepth!);
+            const nextHist = opts.realtimeFollows && this.meta?.kind !== "strategy" ? Math.max(1, next - 1) : next;
+            if (nextHist >= candles.length) { this.chartDepthSeed = chartDepth; depthNews = false; }
+        }
+        if (ctx.seriesLimitsChanged || depthNews) {
             this.seriesLimitSeed = new Map([...ctx.seriesLimits].map(([k, v]) => [k, new Map(v)]));
+            this.ltfShortSeed = new Set(ctx.ltfShort);
+            if (depthNews) this.chartDepthSeed = chartDepth;
             return null;
         }
         if (repeating && ctx.missedRepeat !== null) {
@@ -1179,7 +1294,9 @@ export class Session {
         // A request the host never supplied is not an error -- the script runs
         // on, with `na` where the data would be -- so without a note the
         // result looks like a script that plots nothing.
-        for (const key of ctx.requestedSecurities) {
+        // Sorted: the order requests are first met depends on how the run reached them (a sliced requested
+        // context meets some later than a whole-script run), and the list should not.
+        for (const key of [...ctx.requestedSecurities].sort()) {
             const at = key.lastIndexOf("@");
             const symbol = key.slice(0, at), timeframe = key.slice(at + 1);
             warnings.push(
@@ -1350,7 +1467,12 @@ export function letToVar(js: string): string {
             let j = i + 1;
             while (j < n && /[\w$]/.test(js[j])) j++;
             const word = js.slice(i, j);
-            out += word === "let" && prev !== "." ? "var" : word;
+            // Only at the top level, where the bindings must land on the sandbox. A `let` inside a block
+            // stays block-scoped: as a `var` it was hoisted to the top of the enclosing arrow function and
+            // shadowed the OUTER variable in the `if` condition evaluated there (f3038aa0, v4:
+            // `if (... and position_count == 0)` / `position_count = 1` read the hoisted undefined, never
+            // entered; TradingView 4 trades).
+            out += word === "let" && prev !== "." && depth === 0 ? "var" : word;
             i = j; prev = word[word.length - 1]; continue;
         }
         out += c; i++;

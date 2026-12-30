@@ -94,7 +94,9 @@ FLOAT_LITERAL : [0-9]+ '.' [0-9]* ([eE] [+-]? [0-9]+)?
 STR_LITERAL   : '"' ( ~["\r\n\\] | '\\' . | STR_WRAP )* '"'
               | '\'' ( ~['\r\n\\] | '\\' . | STR_WRAP )* '\''
               ;
-fragment STR_WRAP : ( '\r'? '\n' | '\r' ) [ \t]+ ;
+// Empty lines may sit between the quote and the wrapped line: TradingView loads
+// `shorttitle = "A` / `` / ` - B"` at v5 (parity set 2026-12, 15606f3c).
+fragment STR_WRAP : ( ( '\r'? '\n' | '\r' ) [ \t]* )* ( '\r'? '\n' | '\r' ) [ \t]+ ;
 // ANTLR4 lexer rules do NOT support {n} repetition — `{6}` is parsed as an
 // ACTION block, so '#' [0-9a-fA-F]{6} matched '#' plus a SINGLE hex digit and
 // left the rest as an identifier ('#0ebb23' lexed as '#0' then 'ebb23').

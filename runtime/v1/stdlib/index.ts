@@ -278,6 +278,26 @@ const V4_DISPLAY: Record<string, StdlibEntry> = Object.fromEntries(
     }),
 );
 
+/**
+ * v4's non-price requests: flat `earnings()`, `dividends()` and `splits()`, which v5 moved
+ * under `request.*`, with the field constants they take. TradingView v4 compiles
+ * `earnings(syminfo.tickerid, earnings.actual, barmerge.gaps_on, barmerge.lookahead_on)`,
+ * `earnings.estimate`, `dividends.gross`, `dividends.net`, `splits.numerator` and `splits.denominator`,
+ * but not `earnings.standardized` ("Undeclared identifier", probes
+ * dev-docs/tv-parity/_probes/r3a-2026-12/e1 b-earn-v4); v1-v3 have no `earnings` at all (b-earn-v1..v3).
+ */
+const V4_REQUESTS: Record<string, StdlibEntry> = Object.fromEntries(
+    [
+        ["earnings", "request.earnings"], ["dividends", "request.dividends"], ["splits", "request.splits"],
+        ...["earnings.actual", "earnings.estimate", "dividends.gross", "dividends.net",
+            "splits.numerator", "splits.denominator"].map(k => [k, k]),
+    ].map(([to, from]) => {
+        const entry = V5_NAMESPACE_REGISTRY[from];
+        if (!entry) throw new Error(`stdlib: ${from} is missing from the registry`);
+        return [to, entry];
+    }),
+);
+
 export const V4_VIEW: Record<string, StdlibEntry> = {
     ...without(BASE_REGISTRY, V4_REMOVED),
     ...without(V4_NAMESPACE_REGISTRY, CAST_KEYS),
@@ -285,6 +305,7 @@ export const V4_VIEW: Record<string, StdlibEntry> = {
     ...V4_CASTS,
     ...V4_FORMAT,
     ...V4_DISPLAY,
+    ...V4_REQUESTS,
 };
 
 export const V5_REGISTRY: Record<string, StdlibEntry> =
@@ -292,7 +313,8 @@ export const V5_REGISTRY: Record<string, StdlibEntry> =
 
 /** What a v5 script may spell. */
 export const V5_VIEW: Record<string, StdlibEntry> = {
-    ...without(V4_VIEW, V5_REMOVED),
+    // The flat requests are `request.*` from v5 on; their roots stay as the field namespaces.
+    ...without(V4_VIEW, [...V5_REMOVED, "earnings", "dividends", "splits"]),
     ...without(V5_NAMESPACE_REGISTRY, CAST_KEYS),
     ...V5_REGISTRY,
     ...V4_CASTS,
@@ -345,6 +367,7 @@ export const V6_VIEW: Record<string, StdlibEntry> = {
 export const REGISTRY: Record<string, StdlibEntry> = {
     ...GENERATED,
     ...V4_REGISTRY,
+    ...V4_REQUESTS,
     ...V5_NAMESPACE_REGISTRY,
     ...V5_REGISTRY,
     ...V6_REGISTRY,

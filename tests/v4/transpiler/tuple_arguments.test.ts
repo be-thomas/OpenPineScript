@@ -126,7 +126,7 @@ describe("the arity is checked against the tuple, not the function", () => {
   it("too few names is refused", () => {
     expect(() => transpile(
       '//@version=4\nstudy("t")\n[a] = security("AAPL", "D", [close, open])\n',
-    )).toThrow(/was given a 2-element tuple, but you provided 1 variable/);
+    )).toThrow(/Syntax error: Tuple lengths are different! lvalue length is 1 rvalue length is 2\./);
   });
 
   it("the scalar form still reports the registry's verdict", () => {

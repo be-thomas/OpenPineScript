@@ -20,6 +20,16 @@ export interface SeriesSnapshot<T = any> {
  * backing store for very sparse arrays).
  * - get() checks for 'undefined' (a hole) and returns the fallback (NaN/null).
  */
+/**
+ * A requested context (`request.security`) keeps this many bars of a series, the 10,000 back `[]` reaches (RE10007) and
+ * the bar itself, once it has twice that; the script runs there on every
+ * requested bar, over a history far longer than the chart's for a lower timeframe.
+ */
+const REQUESTED_KEEP = 10001;
+
+/** An empty array V8 knows holds doubles; `slice` copies its elements kind. */
+const DOUBLES: number[] = [0.5];
+
 export class Series<T = any> {
     // Native sparse array. 
     // V8 will optimize this if it has many holes.
@@ -38,6 +48,10 @@ export class Series<T = any> {
     // - Strings/Bools -> null (Logical safety)
     private _fallback: any = null; 
     private _typeLocked: boolean = false;
+
+    /** Object values: does a `[]` read old bars of this series (see Context.keepsHistory). */
+    private _keepObjects: boolean | undefined;
+    private _lastObjIndex = -1;
 
     constructor(private ctx: Context, public id: string) {}
 
@@ -63,13 +77,57 @@ export class Series<T = any> {
         // 3. Sparse Assignment
         // Calculate the internal index relative to start.
         const internalIndex = this.ctx.currentBarIndex - this.startBarIndex;
+        if (internalIndex > this.buffer.length && this.execSlots === null) {
+            // The first skipped bar: from here on the written slots are listed (see getExec).
+            const slots: number[] = [];
+            for (let i = 0; i < this.buffer.length; i++) if (this.buffer[i] !== undefined) slots.push(i);
+            this.execSlots = slots;
+        }
         
         // We do NOT pad. We just write.
         // If internalIndex jumps from 5 to 500, indices 6-499 become holes.
         // This is O(1).
-        this.buffer[internalIndex] = val;
+        if (typeof val === "number") {
+            // A numeric series stays an array of doubles (8 bytes a bar, not a boxed number's 24) only if the store
+            // that writes numbers never also writes a string or a bool: V8 turns every array that site stores into
+            // the most general kind the site has seen, and an array literal's site likewise.
+            if (this.buffer.length === 0) this.buffer = DOUBLES.slice(0, 0) as any[];
+            (this.buffer as number[])[internalIndex] = val;
+        } else {
+            this.buffer[internalIndex] = val;
+        }
 
+        // An object (array, map, matrix, UDT) no `[]` ever reads back is not kept for old bars.
+        if (typeof val === "object" && val !== null) {
+            if (this._keepObjects === undefined) this._keepObjects = this.ctx.keepsHistory(this.id);
+            if (!this._keepObjects) {
+                if (this._lastObjIndex >= 0 && this._lastObjIndex !== internalIndex) {
+                    this.buffer[this._lastObjIndex] = undefined as any;
+                    const slots = this.execSlots;
+                    if (slots !== null && slots.length > 0 && slots[slots.length - 1] === this._lastObjIndex) slots.pop();
+                }
+                this._lastObjIndex = internalIndex;
+            }
+        }
+
+        const slots = this.execSlots;
+        if (slots !== null && val !== undefined && (slots.length === 0 || internalIndex > slots[slots.length - 1])) slots.push(internalIndex);
+
+        if (this.buffer.length > 2 * REQUESTED_KEEP && this.ctx.main !== null && !this.ctx.isForming) this.dropOldest();
         return this;
+    }
+
+    /** Forgets all but the newest bars: older ones read as before the series began. */
+    private dropOldest(): void {
+        const drop = this.buffer.length - REQUESTED_KEEP;
+        this.buffer.splice(0, drop);
+        this.startBarIndex += drop;
+        if (this.execSlots !== null) {
+            let k = 0;
+            while (k < this.execSlots.length && this.execSlots[k] < drop) k++;
+            this.execSlots = this.execSlots.slice(k).map(i => i - drop);
+        }
+        if (this._lastObjIndex >= 0) this._lastObjIndex = Math.max(-1, this._lastObjIndex - drop);
     }
 
     /**
@@ -102,8 +160,57 @@ export class Series<T = any> {
      */
     public redirect: Series<T> | null = null;
 
+    /**
+     * `x[n]` on a variable declared in an `if`/`switch` branch: the value n EXECUTIONS of the branch back,
+     * not n bars back (TradingView probe _probes/r3h-2026-12/b2, v2 to v6). The buffer is bar-indexed with
+     * holes where the branch did not run, so the n-th written slot back is the answer; when the branch has
+     * not written on this bar yet (a self-reference, `x = nz(x[1]) + 1`), the last written slot is `x[1]`.
+     */
+    public getExec(offset: number): T | null {
+        if (this.redirect !== null) return this.redirect.getExec(offset);
+        if (!Number.isInteger(offset) && Number.isFinite(offset)) offset = Math.floor(offset);
+        if (offset <= 0) return this.get(offset);
+        const cur = this.ctx.currentBarIndex - this.startBarIndex;
+        const slots = this.execSlots;
+        if (slots === null) {
+            // No bar skipped before this one: slot i is the i-th execution. Unless this bar skipped ahead
+            // (cur beyond the buffer, the branch not yet written here), that is the bar-indexed read.
+            const len = this.buffer.length;
+            if (this.startBarIndex === -1 || cur <= len) return this.get(offset);
+            return this.slotValue(len - offset);
+        }
+        // The last listed slot at or before this bar; it is nearly always the last one.
+        let pos = slots.length - 1;
+        if (pos >= 0 && slots[pos] > cur) {
+            let lo = 0, hi = pos;
+            pos = -1;
+            while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                if (slots[mid] <= cur) { pos = mid; lo = mid + 1; } else hi = mid - 1;
+            }
+        }
+        if (pos < 0) return this._fallback;
+        const at = slots[pos] === cur ? pos - offset : pos - offset + 1;
+        return at < 0 ? this._fallback : this.slotValue(slots[at]);
+    }
+
+    /** The value written at buffer slot i, the fallback for none. */
+    private slotValue(i: number): T | null {
+        if (i < 0) return this._fallback;
+        const val = this.buffer[i];
+        return val === undefined || val === null ? this._fallback : val;
+    }
+
+    /**
+     * Once a bar has been skipped between two writes (bar index and write count differ), the buffer slots
+     * written, in order, so getExec finds the n-th execution back without walking the holes; null before.
+     */
+    private execSlots: number[] | null = null;
+
     public get(offset: number): T | null {
         if (this.redirect !== null) return this.redirect.get(offset);
+        // A fractional offset is floored: `close[math.sqrt(8)]` reads `close[2]` (v3 037689f2, to 2.9e-11).
+        if (!Number.isInteger(offset) && Number.isFinite(offset)) offset = Math.floor(offset);
         // Target Bar = Current - Offset
         const targetBarIndex = this.ctx.currentBarIndex - offset;
         const internalIndex = targetBarIndex - this.startBarIndex;
@@ -141,6 +248,8 @@ export class Series<T = any> {
     /** Restores head state captured by snapshotMeta() (live-tick rollback). */
     public restoreTo(m: SeriesSnapshot<T>): void {
         this.buffer.length = m.len;
+        const slots = this.execSlots;
+        if (slots !== null) while (slots.length > 0 && slots[slots.length - 1] >= m.len) slots.pop();
         this._val = m.val;
         this.startBarIndex = m.start;
         this._fallback = m.fallback;

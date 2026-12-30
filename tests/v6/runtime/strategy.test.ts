@@ -62,9 +62,12 @@ describe("strategy.exit() evaluates parameter pairs", () => {
 
   it("mirrors for a short", () => {
     // Short at 100: profit 500 → 95, absolute limit 92. Nearer is 95.
+    // qty = 1: the default 100% of equity would be margin-called at the bar's high (110) before the take-profit,
+    // as TradingView does (637c71f5), and this test is about the profit / limit pair.
     const TPS = 'strategy.exit("X", "S", limit = 92.0, profit = 500)\n';
-    expect(run(at(6, SHORT + TPS)).trades[0].exitPrice).toBeCloseTo(95, 8);
-    expect(run(at(5, SHORT + TPS)).trades[0].exitPrice).toBeCloseTo(92, 8);
+    const SHORT1 = 'if bar_index == 0\n    strategy.entry("S", strategy.short, qty = 1)\n';
+    expect(run(at(6, SHORT1 + TPS)).trades[0].exitPrice).toBeCloseTo(95, 8);
+    expect(run(at(5, SHORT1 + TPS)).trades[0].exitPrice).toBeCloseTo(92, 8);
   });
 
   it("the guide's own example: profit = 0 and loss = 0 exit at the entry price", () => {

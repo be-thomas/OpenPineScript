@@ -132,10 +132,22 @@ function usesReassignment(src: string): boolean {
   return /:=/.test(src);
 }
 
+/**
+ * Does this source use `if` or `for`? v1 has neither: TradingView's v1 compiler answers "no viable alternative at
+ * input 'if'. Try to add line '//@version=2' to the top of your script" and "Script could not be translated from:
+ * for i = 0 to 2" (probes vprobe-trades2-2026-12/loops/v1_if and v1_for, captures b3-out/25_v1_if and 24_v1_for).
+ */
+function usesIfOrFor(src: string): boolean {
+  return src.split(/\r?\n/).some(l => /(^|[\s=(,])(if|for)\s/.test(l.replace(/\/\/.*$/, "")));
+}
+
 const CANDIDATES = FILES.filter(f => !(f in EXPECTED_FAILURES));
 
 /** Sources both versions must transpile, byte-identically. */
-const TRANSPILABLE = CANDIDATES.filter(f => !usesReassignment(read(f)));
+const TRANSPILABLE = CANDIDATES.filter(f => !usesReassignment(read(f)) && !usesIfOrFor(read(f)));
+
+/** Sources with `if` / `for`: v2 transpiles them, v1 refuses them. */
+const V1_REFUSES = CANDIDATES.filter(f => !usesReassignment(read(f)) && usesIfOrFor(read(f)));
 
 /** Sources that exercise the single v1→v2 delta. */
 const V2_ONLY = CANDIDATES.filter(f => usesReassignment(read(f)));
@@ -153,8 +165,10 @@ describe("corpus inventory", () => {
   it("a real majority of the corpus actually transpiles", () => {
     // The floor that stops this suite going quietly vacuous again. If parsing
     // regresses, files drop out of TRANSPILABLE and this fails loudly.
-    expect(TRANSPILABLE.length).toBeGreaterThanOrEqual(18);
-    expect(TRANSPILABLE.length / FILES.length).toBeGreaterThan(0.5);
+    expect(TRANSPILABLE.length + V1_REFUSES.length).toBeGreaterThanOrEqual(18);
+    expect((TRANSPILABLE.length + V1_REFUSES.length) / FILES.length).toBeGreaterThan(0.5);
+    expect(TRANSPILABLE.length).toBeGreaterThan(0);
+    expect(V1_REFUSES.length).toBeGreaterThan(0);
   });
 
   it("the v1→v2 delta is actually exercised", () => {
@@ -205,6 +219,19 @@ describe("v1 and v2 are the same language", () => {
       if (bare.ok && annotated.ok) {
         expect(normaliseLocIds(bare.js)).toBe(normaliseLocIds(annotated.js));
       }
+    });
+  }
+});
+
+describe("v1 has no `if` or `for`", () => {
+  for (const file of V1_REFUSES) {
+    it(`${file} — v2 transpiles it, v1 refuses it`, () => {
+      const src = read(file);
+      const v1 = attempt(1, src);
+      const v2 = attempt(2, src);
+      expect(v2.ok, v2.ok ? "" : `v2 rejected: ${(v2 as any).message}`).toBe(true);
+      expect(v1.ok).toBe(false);
+      if (!v1.ok) expect(v1.message).toMatch(/no viable alternative at input 'if'|Script could not be translated from: for /);
     });
   }
 });

@@ -75,9 +75,10 @@ indicator("t")
 bool b = close > open
 h() => b[1]
 plot(na(h()) ? 1 : 0, "viaFn")
-plot(na(b[1]) ? 1 : 0, "script")
+plot(b[1] == false ? 1 : 0, "script")
 `, bars6);
-    expect(values(r, "script")[0]).toBe(0);
+    // `na(b[1])` on a bool is a compile error in v6 (vprobe-plots3-2026-12 ce/c6_*): compare with false instead.
+    expect(values(r, "script")[0]).toBe(1);
     expect(values(r, "viaFn")[0]).toBe(0);
   });
   it("v5: it stays na on the first call", () => {

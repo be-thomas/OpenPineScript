@@ -40,7 +40,7 @@ describe("color.from_gradient matches TradingView's channel rounding", () => {
 });
 
 // v5 was probed too (dev-docs/tv-parity/_probes/version-scope/v5-color-gradient: identical lines).
-// v4 was not: it keeps the per-channel rounding (255 * 0.25 = 63.75 -> 64).
+// v4 too (_probes/alpha-2026-12 p1, p5): it truncates as v6 does (255 * 0.25 = 63.75 -> 63).
 describe("color.from_gradient by version", () => {
   const first = (src: string) => {
     const s = new Session();
@@ -54,7 +54,7 @@ describe("color.from_gradient by version", () => {
       .toBe("x=0.1 r=25 g=1 b=0 t=0 | t2=7");
     expect(first(`//@version=5\nindicator("g")\nplot(color.r(color.from_gradient(0.25, 0, 1, #000000, #ff1100)))`)).toBe(63);
   });
-  it("v4 keeps rounding", () => {
-    expect(first(`//@version=4\nstudy("g")\nplot(color.r(color.from_gradient(0.25, 0, 1, #000000, #ff1100)))`)).toBe(64);
+  it("v4 truncates like v6 (probe _probes/alpha-2026-12 p5)", () => {
+    expect(first(`//@version=4\nstudy("g")\nplot(color.r(color.from_gradient(0.25, 0, 1, #000000, #ff1100)))`)).toBe(63);
   });
 });

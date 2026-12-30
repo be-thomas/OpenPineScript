@@ -85,9 +85,22 @@ describe("a tuple body, read back by a tuple declaration", () => {
 });
 
 describe("arity is checked against the definition", () => {
-  it("too few variables is refused, and says how many there are", () => {
+  it("too few variables is refused at v4, and says how many there are", () => {
+    const src = head(4) + "trio(x) =>\n    [x, x, x]\n[a, b] = trio(1.0)\n";
+    expect(() => transpile(src)).toThrow(/Syntax error: Tuple lengths are different! lvalue length is 2 rvalue length is 3\./);
+  });
+
+  // TradingView (probes c7_*, w_c7_*, vprobe-errorsCD-2026-12) drops the trailing values only for a function WITH a
+  // parameter whose value is an `if` / `switch` block (v4, v5, v6): the shape behind the published scripts that unpack
+  // a 3-tuple into two. Every other shape is refused at every version.
+  it("too few variables is refused at v5 for a plain tuple, with TradingView's text", () => {
     const src = head(5) + "trio(x) =>\n    [x, x, x]\n[a, b] = trio(1.0)\n";
-    expect(() => transpile(src)).toThrow(/'trio' returns 3 values, but you provided 2/);
+    expect(() => transpile(src)).toThrow(/The quantities of tuple elements on each side of the assignment operator do not match\. The right side has 3 but the left side has 2\./);
+  });
+
+  it("too few variables is accepted for a parameter function returning an if block, the trailing values dropped", () => {
+    const body = "trio(x) =>\n    if x > 0\n        [x, x, x]\n    else\n        [x, x, x]\n[a, b] = trio(1.0)\n";
+    for (const v of [4, 5]) expect(() => transpile(head(v) + body)).not.toThrow();
   });
 
   it("too many is refused the same way", () => {
@@ -133,7 +146,7 @@ describe("a body that ends in an `if`", () => {
 
   it("...and its arity is the branches'", () => {
     expect(() => transpile(head(5) + PIVOT + "[a, b, c] = f(true)\n"))
-      .toThrow(/'f' returns 2 values, but you provided 3/);
+      .toThrow(/Array index out of bounds! Array size is 2 index is 2/);
   });
 
   it("an `else if` chain is followed too", () => {
@@ -234,7 +247,9 @@ describe("v1 to v3 accept it too", () => {
 
     it(`v${v}: the arity is still checked against the definition`, () => {
       const src = head(v) + "trio(x) =>\n    [x, x, x]\n[a, b] = trio(1.0)\n";
-      expect(() => transpile(src)).toThrow(/'trio' returns 3 values, but you provided 2/);
+      expect(() => transpile(src)).toThrow(v === 3
+        ? /Assertion failed: Tuple lengths are different! lvalue length is 2 rvalue lenght is 3/
+        : /Assertion failed: Array lengths are different! lvalue length is 2 rvalue lenght is 3/);
     });
 
     it(`v${v}: a function whose last statement is not a tuple is refused`, () => {

@@ -28,6 +28,7 @@
  *                          Repeat for multiple inputs. Run once to see available IDs.
  *
  * Debug:
+ *   --tradingview-symbols  Read symbol input defaults as TradingView renames them (see Session.setTradingViewSymbols)
  *   --show-transpiled      Print the compiled JavaScript before running
  *   --dry-run              Run one bar only, emit inputs JSON, then exit
  */
@@ -41,6 +42,7 @@ import type { PineVersion } from "../../transpiler/common/version";
 import { DEFAULT_PROFILE } from "../../transpiler/common/profiles";
 import { runComparison } from "../../utils/v2/comparison_engine";
 import { buildPerformance } from "../../runtime/v1/session";
+import { tvSymbolSearch } from "../../runtime/v1/symbolSearch";
 
 // --- Terminal Colors ---
 const C = {
@@ -71,6 +73,7 @@ interface CliArgs {
     tolerance: number;
     // Misc
     inputs: Record<string, string>;
+    tradingViewSymbols: boolean;
     showTranspiled: boolean;
     dryRun: boolean;
 }
@@ -138,6 +141,7 @@ function parseArgs(argv: string[]): CliArgs {
         outComparison:  getFlag(args, "--out-comparison"),
         tolerance,
         inputs,
+        tradingViewSymbols: args.includes("--tradingview-symbols"),
         showTranspiled: args.includes("--show-transpiled"),
         dryRun:         args.includes("--dry-run"),
     };
@@ -173,6 +177,8 @@ ${C.Bold}Input overrides:${C.Reset}
   --input <key=value>    Override a Pine Script input by its sequential ID.
                          E.g. --input input_0=20 --input input_1=0.5
                          Run the script once to discover available input IDs.
+  --tradingview-symbols  Read input.symbol defaults as TradingView renames them when the script
+                         is added (SPY -> BATS:SPY, NSE:NIFTY -> NSE_DLY:NIFTY); off: as written.
 
 ${C.Bold}Debug:${C.Reset}
   --show-transpiled      Print the compiled JavaScript before running
@@ -538,6 +544,7 @@ export async function main(argv: string[] = process.argv) {
 
     // 3. Setup Context — apply any input overrides before first bar
     const ctx = new Context(profile);
+    if (cli.tradingViewSymbols) ctx.symbolResolver = tvSymbolSearch;
 
     for (const [key, rawVal] of Object.entries(cli.inputs)) {
         const numVal = parseFloat(rawVal);
@@ -574,8 +581,14 @@ export async function main(argv: string[] = process.argv) {
         ctx.is_history  = !ctx.is_last;
         ctx.is_realtime = ctx.is_last;
 
-        ctx.setBar(bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume);
-        executeBar();
+        // `calc_on_order_fills`: the script runs again on the bar's ticks after a fill, as Session.runHistory runs it
+        // (the CLI ran each bar once, so a varip counter rose once per bar).
+        if (ctx.calcOnOrderFills) {
+            ctx.runBarWithFills(bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume, executeBar);
+        } else {
+            ctx.setBar(bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume);
+            executeBar();
+        }
         ctx.finalizeBar();
     });
 

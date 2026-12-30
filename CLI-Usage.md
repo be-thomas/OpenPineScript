@@ -396,6 +396,13 @@ npx openpinescript strategy.pine --data data.csv --dry-run 2>/dev/null | jq '.in
 
 The `id` values are what `--input` expects.
 
+### `--tradingview-symbols`
+
+Reads `input.symbol` defaults (and `input(type = symbol)` before v5) the way TradingView renames them when a
+script is added to a chart: a bare ticker becomes its symbol search's top hit (`SPY` becomes `BATS:SPY`), and some
+tickers with an exchange become the data feed TradingView serves (`NSE:NIFTY` becomes `NSE_DLY:NIFTY`). A default
+equal to the chart's own symbol is kept. Off by default: every default stays as written.
+
 ---
 
 ## Debug flags

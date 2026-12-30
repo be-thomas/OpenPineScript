@@ -193,6 +193,17 @@ describe("a keyword argument's NAME is not a read of that word", () => {
   });
 });
 
+describe("str.format and str.length are v4 (TradingView v4 runs both)", () => {
+  it("v4 accepts them", () => {
+    expect(() => compileScript('//@version=4\nstudy("t")\nx = str.length("abc")\ny = str.format("{0}", 1)\n')).not.toThrow();
+  });
+
+  it("v3 does not have them", () => {
+    expect(() => compileScript('//@version=3\nstudy("t")\nx = str.length("abc")\n')).toThrow();
+    expect(() => compileScript('//@version=3\nstudy("t")\nx = str.format("{0}", 1)\n')).toThrow();
+  });
+});
+
 describe("str.replace_all predates the str namespace", () => {
   /**
    * SOURCING. `str.*` is v5 — `tostring` becomes `str.tostring`, and the rest
@@ -228,7 +239,9 @@ describe("str.replace_all predates the str namespace", () => {
   });
 
   it("the rest of str.* is still v5 — the namespace did not move", () => {
-    for (const name of ["str.length", "str.tostring", "str.format"]) {
+    // TradingView v4 has str.format, str.length, str.replace_all and str.split and refuses every other member
+    // (vprobe-drawings-2026-12 b3-out v4s_*, v4_str*); str.length and str.format were in this list before.
+    for (const name of ["str.upper", "str.tostring", "str.contains"]) {
       expect(() => compileScript(`//@version=4\nstudy("t")\nx = ${name}("a")\n`),
              name).toThrow(/is not available in Pine Script v4/);
     }

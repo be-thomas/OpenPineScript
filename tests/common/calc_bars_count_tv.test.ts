@@ -2,7 +2,9 @@
  * `indicator(calc_bars_count = N)` runs the script on the last N bars only; the
  * first of them is bar_index 0. TradingView capture, popular-author batch
  * 2026-11-21 (v6); v5's indicator() is the same declaration. strategy() is in
- * round4_slice_c_tv.test.ts (capture n51); v4's study() was not probed and is unchanged.
+ * round4_slice_c_tv.test.ts (capture n51). v4's study() applies it too (TradingView probes r4e4-2026-12 cbc4,
+ * cbc5: study(calc_bars_count = 9999) has bar_index 9998 on the live bar of a ~17,400-bar chart; see
+ * calc_bars_count_live_10000_tv.test.ts).
  */
 import { describe, it, expect } from "vitest";
 import { Session } from "../../runtime/v1/session";
@@ -111,11 +113,13 @@ plot(bar_index, "bi")
 });
 
 describe("calc_bars_count on a v4 study()", () => {
-  it("is not applied (not probed)", () => {
+  it("is applied, as indicator()'s (probes cbc4, cbc5)", () => {
     const s = new Session();
     expect(s.compile(`//@version=4\nstudy("t", calc_bars_count = 50)\nplot(bar_index)\n`).errors).toEqual([]);
     const r: any = s.runHistory(bars);
-    expect(r.series[0].data.length).toBe(120);
-    expect(r.series[0].data[0].value).toBe(0);
+    const bi = r.series[0].data.map((p: any) => p?.value ?? null);
+    expect(bi.length).toBe(120);
+    expect(bi.slice(0, 70).every((x: any) => x === null)).toBe(true);
+    expect(bi.slice(70)).toEqual(Array.from({ length: 50 }, (_, i) => i));
   });
 });

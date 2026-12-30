@@ -126,7 +126,9 @@ describe.each([3, 4, 5, 6])("v%i true self-reference", (v) => {
   it("a redeclaration in the SAME block is not a shadow", () => {
     const r = run(head(v) + 'if close > 0\n    s = 1.0\n    s = s + 1\nplot(close)\n');
     expect(r.errors.length).toBe(1);
-    expect(r.errors[0]).toMatch(/'s' cannot reference itself/);
+    // v5/v6: TradingView's compiler names the redeclaration, line 5 col 5
+    // (compile checks 2026-12-13): "'s' is already defined" (v6 double quotes).
+    expect(r.errors[0]).toMatch(v >= 5 ? /@L5:C4: ['"]s['"] is already defined/ : /'s' cannot reference itself/);
   });
 });
 
@@ -174,7 +176,8 @@ describe.each([3, 4])("v%i ':=' that assigns the shadow does not unfreeze the ou
   it("a ':=' on a same-named parameter", () => {
     const r = run(head(v) + 's = 1.0\ng(s) =>\n    s := s * 2\n    s\nif close > 0\n    s = s + 1\nplot(g(close), "g")\n');
     expect(r.errors.length).toBe(1);
-    expect(r.errors[0]).toMatch(/Undeclared identifier 's'\./);
+    // TradingView refuses a reassigned parameter outright (vprobe-plots3-2026-12 intr-v3, intr-v4).
+    expect(r.errors[0]).toMatch(/Function arguments (can't|cannot) be mutable/);
   });
 
   it("a ':=' on the outer in a nested block still unfreezes it", () => {

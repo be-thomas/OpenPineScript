@@ -187,12 +187,14 @@ describe("request.security(calc_bars_count)", () => {
     expect(values(r, "b")).toEqual([200, 201, 202, 203, 204, 205, 206, 207, 208, 209]);
   });
 
-  it("on the chart's own series too, and the argument is not reported as dropped", () => {
+  // On the chart's own symbol and timeframe the depth is the chart's: the script runs on the last N bars
+  // (TradingView probes r3m-2026-12/I3, "60" on BINANCE:BTCUSDT 1h, and I5, "" on NASDAQ:AAPL 1h, v5 and v6).
+  it("on the chart's own series it shortens the chart, and the argument is not reported as dropped", () => {
     const s = new Session();
     s.setChart({ symbol: "BINANCE:BTCUSDT", timeframe: "D" });
     s.compile('//@version=5\nindicator("t")\nplot(request.security(syminfo.tickerid, "", close, calc_bars_count = 4), "x")\n');
     const r: any = s.runHistory(dailyBars);
-    expect(values(r, "x")).toEqual([200, 201, 202, 203, 204, 205, 206, 207, 208, 209]);
+    expect(values(r, "x")).toEqual([null, null, null, null, null, null, 206, 207, 208, 209]);
     expect(r.droppedArguments).toEqual([]);
   });
 

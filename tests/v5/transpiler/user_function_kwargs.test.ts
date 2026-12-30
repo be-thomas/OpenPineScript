@@ -56,9 +56,8 @@ describe("a user-defined function called with keyword arguments", () => {
     expect(lastPlot(src)).toBe(12);
   });
 
-  it("works at v4 and v2, where the same dispatch runs", () => {
+  it("works at v4, where the same dispatch runs (v1-v3 refuse it, TradingView vprobe-plots3-2026-12 intk)", () => {
     expect(lastPlot('//@version=4\nstudy("t")\nf(a, b) =>\n    a + b\nplot(f(1, b = 5))\n')).toBe(6);
-    expect(lastPlot('//@version=2\nstudy("t")\nf(a, b) => a + b\nplot(f(1, b = 5))\n')).toBe(6);
   });
 
   it("leaves a single-line body's object literal alone", () => {

@@ -114,6 +114,15 @@ export function isProvablyFloat(node: any, scopes: ScopeInfo): boolean {
   return false;
 }
 
+/** Is `node` an integer literal, optionally signed (`89`, `-1`)? */
+export function isIntLiteral(node: any): boolean {
+  const n = unwrap(node);
+  const k = ruleName(n);
+  if (k === "Num_literalContext") return Boolean(n.INT_LITERAL?.());
+  if (k === "Unary_exprContext" && !n.NOT?.()) return isIntLiteral(n.sqbr_expr());
+  return false;
+}
+
 /** Is `node` the bare identifier `na`? */
 export function isPlainNa(node: any): boolean {
   const n = unwrap(node);

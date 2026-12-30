@@ -55,6 +55,40 @@
  */
 import { Context } from "../context";
 import { opensDay } from "../sessions";
+import { periodEnd } from "../timeframes";
+import { sessionCloseAfter } from "./time";
+
+const DAY_MS = 86_400_000;
+
+/**
+ * Does the bar close the session day, on a symbol that trades around the clock? Its day is the
+ * UTC calendar day (the one `opensDay` reads), so the last bar is the one whose close reaches the
+ * next 00:00 UTC: 23:00 on 1h, 20:00 on 4h, 23:55 on 5m. TradingView knows the session's end in
+ * advance, so this is true on the history bar and on the live one alike (probe r3m-2026-12/G:
+ * BINANCE:BTCUSDT 1h and 4h, v5 and v6).
+ */
+function closesClockDay(ctx: Context): boolean {
+    const t = Number(ctx.time);
+    if (!Number.isFinite(t)) return false;
+    const end = periodEnd(t, String(ctx.resolution), true);
+    return Number.isFinite(end) && end >= (Math.floor(t / DAY_MS) + 1) * DAY_MS;
+}
+
+/**
+ * Does the bar close the trading day, on a symbol with a session? Its close (the bar's end) reaches the end of
+ * the session the bar trades in: the 15:30 New York bar on a NASDAQ:AAPL 1h chart (TradingView probe
+ * r3m-2026-12/G on NASDAQ:AAPL 1h, v5 and v6, every day of 1,372 bars but the exchange's half days, which the
+ * bars do not tell). False when the session has no hours to read ("regular", none given).
+ */
+function closesSession(ctx: Context): boolean {
+    const t = Number(ctx.time);
+    if (!Number.isFinite(t)) return false;
+    const root: any = (ctx as any).main ?? ctx;
+    const close = sessionCloseAfter(String(root.sessionSpec ?? ""), root.timezone, t);
+    if (!Number.isFinite(close)) return false;
+    const end = periodEnd(t, String(ctx.resolution), false);
+    return Number.isFinite(end) && end >= close;
+}
 
 /**
  * Is the chart's timeframe intraday?
@@ -114,28 +148,19 @@ export const session = {
     /**
      * True on the last bar of the day's session.
      *
-     * ── Answerable on daily and above; not answerable intraday ──────────────
+     * On "1D" and higher, one bar IS one session, so every bar is its session's last.
      *
-     * On "1D" and higher, one bar IS one session, so every bar is its session's
-     * last — that is a fact about the timeframe, not a guess, and it is what
-     * this returns.
-     *
-     * Intraday it is unanswerable here. The last bar of a day is the bar whose
-     * SUCCESSOR opens a new one, and the successor has not arrived: this engine
-     * is fed one bar at a time, and looking ahead is exactly the thing it must
-     * not do. So intraday gets `false`, always.
-     *
-     * That is a stated gap rather than an approximation. A script closing
-     * positions on `session.islastbar` will simply never fire intraday under
-     * this engine, which is visible, instead of firing on the wrong bar, which
-     * is not.
+     * Intraday, on a symbol that trades around the clock, the session day is the UTC calendar day and its
+     * end is known in advance: the last bar is the one whose close reaches the next 00:00 UTC
+     * (`closesClockDay`; TradingView probe r3m-2026-12/G). Other symbols' last bar is the one whose close
+     * reaches the session's end (`closesSession`); with no session hours known it is `false`.
      * @getter
      */
-    islastbar: (ctx: Context): boolean => !isIntraday(ctx),
+    islastbar: (ctx: Context): boolean => !isIntraday(ctx) || (ctx.runsAroundTheClock() ? closesClockDay(ctx) : closesSession(ctx)),
 
     /**
      * True on the last REGULAR-session bar of the day. See `islastbar`.
      * @getter
      */
-    islastbar_regular: (ctx: Context): boolean => !isIntraday(ctx),
+    islastbar_regular: (ctx: Context): boolean => !isIntraday(ctx) || (ctx.runsAroundTheClock() ? closesClockDay(ctx) : closesSession(ctx)),
 };

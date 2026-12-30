@@ -22,7 +22,8 @@ import { compile, Context } from "../../../runtime/v1";
 import { Broker, brokerFor } from "../../../runtime/v1/broker";
 
 function build(pine: string) {
-    const js = transpile(pine).replace(/\blet\b/g, "var ");
+    // `if` came with v2 (v1 refuses it)
+    const js = transpile("//@version=2\n" + pine).replace(/\blet\b/g, "var ");
     const ctx = new Context();
     const exec = compile(js, ctx, Object.create(null));
     return { ctx, exec };

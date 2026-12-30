@@ -7,7 +7,8 @@ import { processPendingOrders, oca, direction } from "../../../runtime/v1/stdlib
 interface Bar { o: number; h: number; l: number; c: number; t?: number; }
 
 function runStrategy(pineCode: string, bars: Bar[]): Context {
-    const js = transpile(pineCode).replace(/\blet\b/g, "var ");
+    // `if` came with v2 (v1 refuses it)
+    const js = transpile("//@version=2\n" + pineCode).replace(/\blet\b/g, "var ");
     const ctx = new Context();
     const sandbox: any = Object.create(null);
     const exec = compile(js, ctx, sandbox);
@@ -231,12 +232,13 @@ describe("Broker Emulator: Asynchronous Strategy Entries & Cancellation", () => 
             { o: 45,  h: 60,  l: 40, c: 55 }   // n=2: Entry should be ignored
         ]);
 
-        // Position should be closed by the circuit breaker at the limit price (loss of 50)
+        // Position closed by the circuit breaker at the bar's low, not at the limit price (loss of 50): TradingView,
+        // v2 to v6 (_probes/r2t-2026-12/mil), every liquidation at the breaching bar's extreme.
         assert.strictEqual(ctx.position.size, 0, "Strategy should have flattened");
         assert.strictEqual(ctx.trades.length, 1, "Should only have the forced liquidation trade");
         
         const trade = ctx.trades[0];
-        assert.strictEqual(trade.exitPrice, 50, "Should have exited exactly at the risk limit price");
+        assert.strictEqual(trade.exitPrice, 40, "Should have exited at the bar's low");
         
         // Check internal halt state
         const riskState = (ctx as any)._riskState;
@@ -245,6 +247,7 @@ describe("Broker Emulator: Asynchronous Strategy Entries & Cancellation", () => 
 
     it("should reset the intraday loss halt on a new day", () => {
         const js = transpile([
+            '//@version=2',
             'strategy.risk.max_intraday_loss(50)',
             'if n == 0 or n == 1 or n == 2',
             '    strategy.entry("Entry", strategy.long)'
@@ -264,11 +267,17 @@ describe("Broker Emulator: Asynchronous Strategy Entries & Cancellation", () => 
 
         assert.strictEqual((ctx as any)._riskState.is_halted, true, "Should be halted on Day 1");
 
-        // Bar 2: Day 2 - UTC Midnight has passed. Should reset and allow entry.
+        // Bar 2: Day 2 - UTC Midnight has passed. Should reset and allow entry. The entry bar 1 placed while halted was
+        // not queued (TradingView v2 to v6, _probes/r2t-2026-12/mil3: an entry placed on a halted day never fills at
+        // the next day's open), so the position opens from the entry bar 2 places, at bar 3's open.
         ctx.setBar(Date.UTC(2026, 1, 2, 0, 0), 100, 105, 95, 100, 1000);
         exec(); processPendingOrders(ctx, 105, 95);
 
         assert.strictEqual((ctx as any)._riskState.is_halted, false, "Halt should reset on Day 2");
+        assert.strictEqual(ctx.position.size, 0, "The order placed on the halted day does not fill");
+        ctx.finalizeBar();
+
+        ctx.setBar(Date.UTC(2026, 1, 2, 1, 0), 100, 105, 95, 100, 1000);
         assert.strictEqual(ctx.position.size, 1, "Should be allowed to enter on the new day");
     });
 });
@@ -508,9 +517,11 @@ describe("Broker Emulator: strategy.risk.max_intraday_filled_orders", () => {
             { o: 100, h: 105, l: 75, c: 80  }, // low=75 hits all 3 limits
         ]);
 
-        // A fills (count=1), B fills (count=2), C blocked (count >= 2)
-        // entry() increments the counter each time, so 2 fills total
-        assert.strictEqual(ctx.position.size, 2, "Only 2 of 3 should fill");
+        // A fills (count=1), B fills (count=2), C blocked (count >= 2). The fill that reaches the limit closes the
+        // position at once, at its own price (TradingView, _probes/r4e2-2026-12/mifo M2, see
+        // tests/common/max_intraday_filled_close_tv.test.ts).
+        assert.strictEqual(ctx.position.size, 0, "Closed at the limit");
+        assert.deepStrictEqual(ctx.trades.map((t: any) => [t.entryId, t.entryPrice, t.exitPrice]), [["A", 90, 85], ["B", 85, 85]], "Only 2 of 3 fill");
     });
 
     it("should count market entries toward the daily limit", () => {
@@ -527,7 +538,9 @@ describe("Broker Emulator: strategy.risk.max_intraday_filled_orders", () => {
             { o: 100, h: 105, l: 95, c: 100 },
         ]);
 
-        assert.strictEqual(ctx.position.size, 1, "Second entry blocked by daily limit");
+        // E1 fills the day's one slot and is closed there (mifo M2); E2 is blocked.
+        assert.strictEqual(ctx.position.size, 0, "Closed at the limit");
+        assert.strictEqual(ctx.trades.length, 1, "Second entry blocked by daily limit");
     });
 
     it("should reset the fill counter on a new day", () => {
@@ -541,15 +554,19 @@ describe("Broker Emulator: strategy.risk.max_intraday_filled_orders", () => {
         const day1_bar0 = Date.UTC(2026, 2, 10, 10, 0);
         const day1_bar1 = Date.UTC(2026, 2, 10, 11, 0);
         const day2_bar0 = Date.UTC(2026, 2, 11, 10, 0);
+        const day2_bar1 = Date.UTC(2026, 2, 11, 11, 0);
 
         const ctx = runStrategy(pine, [
-            { o: 100, h: 105, l: 95, c: 100, t: day1_bar0 },  // fills (count=1)
-            { o: 100, h: 105, l: 95, c: 100, t: day1_bar1 },  // blocked (count >= 1)
-            { o: 100, h: 105, l: 95, c: 100, t: day2_bar0 },  // new day, counter resets, fills
+            { o: 100, h: 105, l: 95, c: 100, t: day1_bar0 },
+            { o: 100, h: 105, l: 95, c: 100, t: day1_bar1 },
+            { o: 100, h: 105, l: 95, c: 100, t: day2_bar0 },
+            { o: 100, h: 105, l: 95, c: 100, t: day2_bar1 },
         ]);
 
-        // n=0: fills (size=1). n=1: blocked (still 1). n=2: new day, fills again (size=2).
-        assert.strictEqual(ctx.position.size, 2);
+        // n=0 fills at day 1's second bar, the day's one slot, and is closed there (mifo M2). n=1 is placed after the
+        // limit was reached that day and is not kept (mifo2 M5). n=2, placed on day 2 (the counter reset), fills.
+        assert.strictEqual(ctx.position.size, 0);
+        assert.deepStrictEqual(ctx.trades.map((t: any) => t.entryTime), [day1_bar1, day2_bar1]);
     });
 });
 
@@ -558,64 +575,70 @@ describe("Broker Emulator: strategy.risk.max_intraday_filled_orders", () => {
 // ============================================================
 
 describe("Broker Emulator: strategy.risk.max_drawdown", () => {
+    // Measured on REALIZED equity, and the halt is for good: TradingView probes r2review-2026-12 f3dd (v2 to v6) and
+    // tests/common/risk_halt_rules_tv.test.ts. An open drawdown past the limit halts nothing.
 
-    it("should halt and liquidate when percent drawdown breached", () => {
+    it("does not halt on an open drawdown past the percent limit", () => {
         const pine = [
-            'strategy.risk.max_drawdown(5, "percent")',  // halt at 5% drawdown from peak
-            'if n == 0',
-            '    strategy.entry("Long", strategy.long, 10)',
-        ].join('\n');
-
-        // Starting equity = 100000.
-        // Entry at 100, qty=10. Peak equity = 100000 (before unrealized).
-        // Bar 1: price crashes to low=80. Unrealized PnL = (80-100)*10 = -200.
-        //   Equity = 100000 - 200 = 99800. DD = 200/100000 = 0.2%. Not enough.
-        // Bar 2: price crashes to low=20. Unrealized PnL = (20-100)*10 = -800.
-        //   Equity = 100000 - 800 = 99200. DD from peak(100000) = 0.8%. Still not 5%.
-        //   But wait — the peak equity should be updated correctly.
-        //   Actually with starting cash 100000 and buying 10 @ 100, let's think bigger.
-        // Let me use a simpler scenario: buy 1000 contracts at 100.
-        const pine2 = [
-            // The arithmetic below is worked out against a 100,000 account, so it
-            // says so. The engine's default is TradingView's 1,000,000.
             'strategy("t", initial_capital = 100000)',
             'strategy.risk.max_drawdown(5, "percent")',
             'if n == 0',
             '    strategy.entry("Long", strategy.long, 1000)',
         ].join('\n');
-
-        // Starting equity = 100000. Entry at 100, qty=1000.
-        // Bar 1: close=110. Unrealized = (110-100)*1000 = 10000. Equity = 110000. Peak = 110000.
-        // Bar 2: low=98. Unrealized = (98-100)*1000 = -2000. Equity = 98000.
-        //   DD from peak(110000) = 12000/110000 = 10.9%. Exceeds 5%. HALT.
-        const ctx = runStrategy(pine2, [
-            { o: 100, h: 105, l: 95, c: 100 },   // n=0: entry
-            { o: 100, h: 115, l: 100, c: 110 },   // n=1: equity rises to peak
-            { o: 110, h: 112, l: 95,  c: 98  },   // n=2: big drop triggers halt
+        // Entry at 100, qty 1000; the close of 98 after a 110 peak is a 10.9% open drawdown.
+        const ctx = runStrategy(pine, [
+            { o: 100, h: 105, l: 95, c: 100 },
+            { o: 100, h: 115, l: 100, c: 110 },
+            { o: 110, h: 112, l: 95,  c: 98  },
+            { o: 98,  h: 99,  l: 97,  c: 98  },
         ]);
+        assert.strictEqual(ctx.position.size, 1000, "Still held");
+        assert.strictEqual((ctx as any)._riskState.is_halted, false, "Not halted");
+    });
 
-        assert.strictEqual(ctx.position.size, 0, "Should be liquidated");
+    it("halts for good once a closed trade breaches the percent limit", () => {
+        const pine = [
+            'strategy("t", initial_capital = 100000)',
+            'strategy.risk.max_drawdown(5, "percent")',
+            'if n == 0',
+            '    strategy.entry("Long", strategy.long, 1000)',
+            'if n == 2',
+            '    strategy.close("Long")',
+            'if n == 4',
+            '    strategy.entry("Again", strategy.long, 10)',
+        ].join('\n');
+        // The close fills at 90: a 10,000 loss, 10% of realized equity. Halted; the later entry never fills.
+        const ctx = runStrategy(pine, [
+            { o: 100, h: 105, l: 95, c: 100 },
+            { o: 100, h: 115, l: 100, c: 110 },
+            { o: 110, h: 112, l: 95,  c: 98  },
+            { o: 90,  h: 91,  l: 89,  c: 90  },
+            { o: 90,  h: 91,  l: 89,  c: 90  },
+            { o: 90,  h: 91,  l: 89,  c: 90  },
+        ]);
+        assert.strictEqual(ctx.position.size, 0);
         assert.strictEqual((ctx as any)._riskState.is_halted, true, "Should be halted");
     });
 
-    it("should halt and liquidate when cash drawdown breached", () => {
+    it("halts for good once a closed trade breaches the cash limit", () => {
         const pine = [
             'strategy.risk.max_drawdown(500, "cash")',
             'if n == 0',
             '    strategy.entry("Long", strategy.long, 100)',
+            'if n == 1',
+            '    strategy.close("Long")',
+            'if n == 3',
+            '    strategy.entry("Again", strategy.long, 10)',
         ].join('\n');
-
-        // Entry at 100, qty=100. Equity = 100000.
-        // Bar 1: close=110. Equity = 100000 + (110-100)*100 = 101000. Peak = 101000.
-        // Bar 2: low=90. Equity = 100000 + (90-100)*100 = 99000.
-        //   DD from peak(101000) = 2000. Exceeds 500. HALT.
+        // Entry at 100, qty 100, closed at 90: 1,000 realized. Halted; the later entry never fills.
         const ctx = runStrategy(pine, [
             { o: 100, h: 105, l: 95,  c: 100 },
             { o: 100, h: 115, l: 100, c: 110 },
-            { o: 110, h: 112, l: 90,  c: 95  },
+            { o: 90,  h: 92,  l: 88,  c: 90  },
+            { o: 90,  h: 92,  l: 88,  c: 90  },
+            { o: 90,  h: 92,  l: 88,  c: 90  },
         ]);
-
-        assert.strictEqual(ctx.position.size, 0, "Should be liquidated");
+        assert.strictEqual(ctx.position.size, 0);
         assert.strictEqual((ctx as any)._riskState.is_halted, true);
     });
 });
@@ -745,7 +768,7 @@ describe("Broker Emulator: market orders fill at the next bar's open", () => {
             { o: 110, h: 115, l: 105, c: 112 },
             { o: 112, h: 118, l: 110, c: 117 },
         ];
-        const js = transpile(pine).replace(/\blet\b/g, "var ");
+        const js = transpile('//@version=2\n' + pine).replace(/\blet\b/g, "var ");
         const ctx = new Context();
         const exec = compile(js, ctx, Object.create(null));
         bars.forEach((b, i) => {

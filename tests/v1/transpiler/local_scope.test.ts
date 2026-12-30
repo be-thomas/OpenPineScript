@@ -38,7 +38,11 @@ const head = (v: number) =>
 const CORPUS = path.resolve(__dirname, "../../../examples");
 
 describe("a variable local to an `if` block", () => {
-  for (const v of [1, 2, 3, 4, 5]) {
+  it("v1 has no `if` at all (TradingView refuses it)", () => {
+    expect(() => transpile(head(1) + "if close > open\n    localValue = 1\nplot(localValue)\n")).toThrow(/no viable alternative at input 'if'/);
+  });
+
+  for (const v of [2, 3, 4, 5]) {
     it(`v${v}: is not readable after the block`, () => {
       const src = head(v) + "if close > open\n    localValue = 1\nplot(localValue)\n";
       expect(() => transpile(src)).toThrow(/Undeclared identifier 'localValue'/);

@@ -3,6 +3,11 @@
  * the other drawings have. TradingView capture, popular-author batch 2026-11-21
  * (v6, max_lines_count = 500): 1225 created, the count saws between 500 and 505;
  * probes t09 (max_lines_count = 100) and t10 (not declared: 50).
+ *
+ * Every linefill here has its own pair of lines: a pair holds one linefill, and a
+ * second `linefill.new` on it replaces the first (TradingView probe
+ * dev-docs/tv-parity/_probes/drawings-2026-12/linefill-semantics: 20 distinct pairs
+ * with max_lines_count = 10 leave 15 linefills; the same pair twice is still one).
  */
 import { describe, it, expect } from "vitest";
 import { Session } from "../../runtime/v1/session";
@@ -14,11 +19,8 @@ function sizeAfter(v: string, count: number, decl = "overlay = true"): number {
   const src = `//@version=${v}
 indicator("t", ${decl})
 if barstate.islast
-    var array<line> ls = array.new<line>()
-    for i = 0 to 39
-        ls.push(line.new(0, i, 1, i))
     for k = 0 to ${count - 1}
-        linefill.new(ls.get(k % 40), ls.get((k + 1) % 40), color.red)
+        linefill.new(line.new(0, k, 1, k), line.new(0, k + 1, 1, k + 1), color.red)
     log.info("n={0}", linefill.all.size())
 plot(close)
 `;

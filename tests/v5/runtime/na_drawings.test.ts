@@ -83,8 +83,9 @@ describe("a getter on an na drawing reads na", () => {
 describe("what an na id does NOT excuse", () => {
   it("a collection method on an na receiver is still an error", () => {
     // TradingView's own "Out of bounds index" demo: `array<int> a = na` then
-    // `array.push(a, 111)` raises there too.
-    expect(() => build(HEAD + "array<int> a = na\narray.push(a, 111)\n").exec())
+    // `array.push(a, 111)` raises there too. The demo reads `a` afterwards; a push onto an na array that nothing
+    // reads is dropped (r3a e6-q-pushunused, tests/common/push_onto_unread_na_array_tv.test.ts).
+    expect(() => build(HEAD + "array<int> a = na\narray.push(a, 111)\nlabel.new(0, 0, \"a: \" + str.tostring(a))\n").exec())
       .toThrow(/expected an array, got na/);
   });
 

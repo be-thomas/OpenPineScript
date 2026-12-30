@@ -13,14 +13,18 @@ const bars = Array.from({ length: 6 }, (_, i) => ({
 
 describe("kind on a runtime error", () => {
   it("is script for runtime.error raised on the compile dry run", () => {
-    const c = new Session().compile([
+    const s = new Session();
+    const c = s.compile([
       '//@version=5',
       'indicator("t")',
       'runtime.error("Use a daily chart")',
       'plot(close)',
     ].join("\n"));
-    expect(c.errors).toHaveLength(1);
-    expect(c.errors[0]).toMatchObject({ phase: "runtime", kind: "script", message: "Use a daily chart", line: 3 });
+    // The dry bar's error no longer fails compile(); runHistory raises it on the first real bar.
+    expect(c.errors).toEqual([]);
+    const r: any = s.runHistory(bars);
+    expect(r.errors).toHaveLength(1);
+    expect(r.errors[0]).toMatchObject({ phase: "runtime", kind: "script", message: "Use a daily chart", line: 3, bar: 0 });
   });
 
   it("is script for runtime.error raised mid-history, with its bar", () => {

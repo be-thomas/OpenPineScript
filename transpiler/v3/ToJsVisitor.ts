@@ -27,7 +27,7 @@
  */
 import type { ParseTree, ParserRuleContext } from "antlr4ng";
 import type { PineVersion } from "../common/version";
-import { V2ToJsVisitor } from "../v2/ToJsVisitor";
+import { V2ToJsVisitor, SHADOW_BLOCKS } from "../v2/ToJsVisitor";
 import { isRule } from "../v1/ToJsVisitor";
 import { isStaticallyBool } from "../common/passes/ScopeAnalysis";
 import {
@@ -65,15 +65,6 @@ function isKeywordArgumentName(ctx: IdContext): boolean {
   const parent = (ctx as any).parent;
   // isRule, not instanceof — see the note in the v1 base.
   return isRule(parent, "Kw_argContext") && parent.id?.() === ctx;
-}
-
-const SHADOW_BLOCKS = ["Local_stmts_multilineContext", "Fun_body_singlelineContext"];
-
-/** `findOuterDeclaration`'s lookup: declarations and `:=` targets by name, with their enclosing blocks (outermost first). */
-interface ShadowIndex {
-  root: any;
-  decls: Map<string, Array<{ node: any; blocks: any[] }>>;
-  assigns: Map<string, Array<{ node: any; blocks: any[] }>>;
 }
 
 export class V3ToJsVisitor extends V2ToJsVisitor {
@@ -197,59 +188,6 @@ export class V3ToJsVisitor extends V2ToJsVisitor {
   }
 
   /**
-   * Every `name = …` declaration and `name := …` assignment of the script, with
-   * the blocks around each, built once on first use: `findOuterDeclaration` and
-   * `isReassigned` run for every self-referencing declaration, and walking the
-   * whole tree for each was quadratic on a large script.
-   */
-  private shadowIndex: ShadowIndex | null = null;
-
-  private shadowIndexOf(ctx: any): ShadowIndex {
-    let root = ctx;
-    while (root.parent) root = root.parent;
-    if (this.shadowIndex?.root === root) return this.shadowIndex;
-    const index: ShadowIndex = { root, decls: new Map(), assigns: new Map() };
-    const blocks: any[] = [];
-    const walk = (node: any): void => {
-      const block = SHADOW_BLOCKS.some(b => isRule(node, b));
-      if (block) blocks.push(node);
-      const isDef = isRule(node, "Var_defContext");
-      if (isDef || isRule(node, "Var_assignContext")) {
-        const name = node.id?.()?.getText?.();
-        if (name !== undefined) {
-          const into = isDef ? index.decls : index.assigns;
-          const entry = { node, blocks: blocks.slice() };
-          const list = into.get(name);
-          if (list) list.push(entry); else into.set(name, [entry]);
-        }
-      }
-      for (let i = 0; i < (node.getChildCount?.() ?? 0); i++) walk(node.getChild(i));
-      if (block) blocks.pop();
-    };
-    walk(root);
-    this.shadowIndex = index;
-    return index;
-  }
-
-  /**
-   * The nearest earlier declaration of `name` in a scope that strictly
-   * encloses `ctx`'s: every block around it also surrounds `ctx`, and `ctx`
-   * sits in at least one more. The same block is a redeclaration, not a shadow.
-   */
-  private findOuterDeclaration(name: string, ctx: any): any | null {
-    const mine = new Set<any>();
-    for (let p = ctx.parent; p; p = p.parent) if (SHADOW_BLOCKS.some(b => isRule(p, b))) mine.add(p);
-    const at = ctx.start?.tokenIndex ?? 0;
-    let found: any = null;
-    for (const { node, blocks } of this.shadowIndexOf(ctx).decls.get(name) ?? []) {
-      // `blocks` is outermost first; the block set is the same one the tree gives.
-      if (node !== ctx && (node.start?.tokenIndex ?? 0) < at
-          && blocks.length < mine.size && blocks.every(b => mine.has(b))) found = node;
-    }
-    return found;
-  }
-
-  /**
    * Is `name` the target of a `:=` anywhere in the scope `outer` was declared in
    * (before or after it)? Such a variable is no longer a constant: TradingView
    * v3 and v4 load a shadow over it (dev-docs/tv-parity/_probes/corpus98/
@@ -306,6 +244,21 @@ export class V3ToJsVisitor extends V2ToJsVisitor {
       if (!this.isCompileTimeConstant(n.getChild(i))) return false;
     }
     return true;
+  }
+
+  /**
+   * `[g, h] = f(g)` in a block under a script-level `g`: the tuple's `g` is a new local and `f` reads the outer one
+   * (TradingView probe fx1-2026-12/e4 e4-tup-v5/v6: `out := g * 10 + h` is (G + 1) * 10 + 2G for the outer G, and
+   * the outer keeps counting). One `let` of the same name put the read in the temporal dead zone.
+   */
+  protected override tupleShadowNames(ctx: any): Set<string> {
+    const out = new Set<string>();
+    for (const id of ctx.ids_array().id()) {
+      const name = id.getText();
+      if (/^_+$/.test(name)) continue;
+      if ((this.valueReadsName(name, ctx.arith_expr()) && this.findOuterDeclaration(name, ctx)) || this.readsOuterBeforeDeclaration(name, ctx)) out.add(name);
+    }
+    return out;
   }
 
   override visitVar_def(ctx: Var_defContext): string {
@@ -411,41 +364,4 @@ export class V3ToJsVisitor extends V2ToJsVisitor {
     return super.visitMult_expr(ctx as any);
   }
 
-  // ── 4. No ':='-mutated variable as a security() argument ─────────────────
-
-  /**
-   * Its value at HTF evaluation time is not the value the chart context holds,
-   * so the result would be silently wrong. Wrap the calculation in a function.
-   */
-  protected enforceNoMutableSecurityArg(args: ParseTree | null, ctx: SourceLocated): void {
-    if (!args) return;
-    for (const name of this.scopes.mutated) {
-      // A mutable variable reached through a function CALL is fine — that is
-      // the documented workaround — so only bare references count.
-      if (this.referencesIdentifier(args, name, { skipCalls: true })) {
-        throw this.err(
-          ctx,
-          `cannot use mutable variable '${name}' as an argument for security(). ` +
-          `Wrap the calculation in a function and pass the function call instead.`
-        );
-      }
-    }
-  }
-
-  /**
-   * Does this security-family call carry the mutable-argument restriction?
-   *
-   * A seam, because v5 splits the family: `request.security_lower_tf` keeps the
-   * rule and `request.security` loses it. Answering here rather than in
-   * `emitSecurity` keeps the walk in one place.
-   */
-  protected securityRestrictsMutableArgs(_ctx: Fun_callContext): boolean {
-    return true;
-  }
-
-  protected override emitSecurity(ctx: Fun_callContext): string {
-    if (this.securityRestrictsMutableArgs(ctx))
-      this.enforceNoMutableSecurityArg(ctx.fun_actual_args(), ctx);
-    return super.emitSecurity(ctx as any);
-  }
 }

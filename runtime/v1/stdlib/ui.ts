@@ -3,6 +3,7 @@
  * Implements "Full" Plotting Support (Colors, Styles, Shapes, Fills)
  */
 import { Context } from "../context";
+import { modifyTickerId } from "../tickerId";
 
 // --- Colors (Pine Script Standard) ---
 export const color_red    = "#FF5252";
@@ -230,20 +231,30 @@ export function plotcandle(
     });
 }
 
+/**
+ * `plotarrow(series, title, colorup, colordown, transp, offset, minheight, maxheight, editable, show_last, display,
+ * format, precision, force_overlay)`, v4's order; v5 has no `transp` (V5_POSITIONAL). The signature stopped at
+ * `maxheight` with `minheight` where v4 has `transp`, so `transp =` and `offset =` were dropped: arrows drew on the
+ * bar they were computed on instead of `offset` bars away.
+ */
 export function plotarrow(
     ctx: Context,
     series: number,
     title: string = "Arrow",
     colorup?: string,
     colordown?: string,
-    _minheight: number = 5,
-    _maxheight: number = 100
+    transp?: any,
+    offset?: any,
+    minheight?: any,
+    maxheight?: any,
+    editable?: any, show_last?: any, display?: any, format?: any, precision?: any, force_overlay?: any,
 ): void {
     ctx.registerPlot({
+        ...shown({ offset, minheight, maxheight, editable, show_last, display, format, precision, force_overlay }),
         type: 'arrow',
         value: Number(series),
         title,
-        color: Number(series) >= 0 ? (colorup || "#4CAF50") : (colordown || "#FF5252")
+        color: withTransp(Number(series) >= 0 ? (colorup || "#4CAF50") : (colordown || "#FF5252"), transp)
     });
 }
 
@@ -428,20 +439,20 @@ export function color(col: any, transp?: any): string | number {
  * namespaces, so v1–v4 spell both of them `tickerid`; v5 renames this one to
  * `ticker.new` and leaves the variable alone.
  *
- * `session` and `adjustment` are accepted and IGNORED. Both select a different
- * data feed on TradingView — extended hours, dividend adjustment — and this
- * engine has one feed, the bars it was handed. Accepting them keeps
- * `tickerid("BATS", "AAPL", session.regular)` (a v4 documentation example)
- * running against the chart's own data, which is what it would produce anyway
- * for a regular-session request; asking for `session.extended` gets the same
- * bars, which is a divergence rather than a refusal because the ticker id is
- * usually handed straight to `security()`, where an unknown symbol already
- * reports itself.
+ * `session` and `adjustment` select a different data feed on TradingView —
+ * extended hours, dividend adjustment — and this engine has one feed, the bars
+ * it was handed. They are written into the id (`={"session":"extended",
+ * "symbol":"BATS:AAPL"}`), and the request is answered from the chart's own
+ * data where the chart is a 24x7 symbol, as `ticker.modify` is.
  */
-export function tickerid(prefix: any, ticker: any, _session?: any, _adjustment?: any): string {
-    const p = String(prefix && typeof prefix.valueOf === "function" ? prefix.valueOf() : prefix ?? "");
-    const t = String(ticker && typeof ticker.valueOf === "function" ? ticker.valueOf() : ticker ?? "");
-    return p ? `${p}:${t}` : t;
+export function tickerid(prefix: any, ticker: any, session?: any, adjustment?: any, backadjustment?: any, settlement_as_close?: any): string {
+    const u = (x: any) => (x && typeof x.valueOf === "function" ? x.valueOf() : x);
+    const p = String(u(prefix) ?? "");
+    const t = String(u(ticker) ?? "");
+    // The modifiers are part of the id, as TradingView prints it (../tickerId.ts); the regular session is the default.
+    return modifyTickerId(p ? `${p}:${t}` : t, {
+        session: u(session), adjustment: u(adjustment), backadjustment: u(backadjustment), settlement_as_close: u(settlement_as_close),
+    });
 }
 
 
@@ -506,10 +517,11 @@ export function alert(ctx: Context, message: any, freq?: any): void {
 
 /**
  * currency.* — the account currency the strategy reports in. Host-provided;
- * NONE means "same as the symbol". See R-15.
+ * NONE means "same as the symbol". See R-15. Its value is the string "NONE" on
+ * TradingView ("[" + currency.NONE + "]" prints "[NONE]", v5 and v6, _probes/r2d-2026-12 strat-cur2).
  */
 export const currency = {
-    NONE: "", USD: "USD", EUR: "EUR", GBP: "GBP", JPY: "JPY",
+    NONE: "NONE", USD: "USD", EUR: "EUR", GBP: "GBP", JPY: "JPY",
     CHF: "CHF", AUD: "AUD", CAD: "CAD", NZD: "NZD", HKD: "HKD",
     SGD: "SGD", INR: "INR", RUB: "RUB", ZAR: "ZAR", TRY: "TRY",
     // The rest of the ISO 4217 set TradingView exposes. A missing member of an

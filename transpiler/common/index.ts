@@ -37,6 +37,7 @@ import {
   KNOWN_VERSIONS,
   registerImplementedVersions,
 } from "./version";
+import { declarationName, hasIndicatorOutput } from "../v6/rules";
 import { explainParseErrors, explainEndOfFile, NO_VERSION_HINT } from "./parseErrors";
 import { LanguageProfile, profileFor, UnimplementedVersionError } from "./profiles";
 
@@ -118,11 +119,92 @@ function refuseReturnType(source: string, version: number): void {
   const lines = source.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const m = /^(\s*)([A-Za-z_][\w.]*(?:<[^>()]*>)?(?:\[\])?)\s+([A-Za-z_]\w*)\s*\(.*\)\s*=>/.exec(lines[i]);
-    if (!m || NOT_A_RETURN_TYPE.has(m[2])) continue;
+    // `upBar and (a or b) => …` is a switch arm, not `type name(…) =>`: a keyword
+    // in the name slot can never be a function's name.
+    if (!m || NOT_A_RETURN_TYPE.has(m[2]) || NOT_A_RETURN_TYPE.has(m[3])) continue;
     throw new Error(
       `Pine Script v${version} Error at @L${i + 1}:C${m[1].length}: A function can't declare a ` +
       `return type: remove '${m[2]}' before '${m[3]}'.`,
     );
+  }
+}
+
+/**
+ * TradingView's editor wants exactly one declaration (`study`/`indicator`, `strategy`, `library`):
+ * none, two, or a study with a strategy is refused at every version (probes vprobe-errorsCD-2026-12
+ * 01-31 of b4-out). v1-v4 and v5 report line 1; v6 reports line 1 for none and the second
+ * declaration's line for two.
+ */
+function enforceOneDeclaration(tree: any, version: PineVersion): void {
+  const names = new Set(version >= 5 ? ["indicator", "strategy", "library"] : ["study", "strategy"]);
+  const lines: number[] = [];
+  let statements = false;
+  let later = false;
+  const walk = (n: any): void => {
+    if (!n) return;
+    const k = n.constructor?.name;
+    if (k === "Fun_callContext") {
+      const callee = n.id?.()?.getText?.();
+      if (names.has(callee)) lines.push(n.start?.line ?? 1);
+      else if (version <= 4 && (callee === "indicator" || callee === "library")) later = true;
+    }
+    if (n.symbol) { if (n.symbol.type !== -1 && n.getText().trim() !== "") statements = true; return; }
+    for (let i = 0; i < (n.getChildCount?.() ?? 0); i++) walk(n.getChild(i));
+  };
+  walk(tree);
+  // A script of nothing but comments gets its own message (Session.compile).
+  // A later version's declaration at v1-v4 is the visitor's "Undeclared identifier 'indicator'" (TradingView's own words).
+  if (lines.length === 1 || !statements || (lines.length === 0 && later)) return;
+  let message: string;
+  if (version <= 4) message = "The script must have one study() or strategy() function call";
+  else {
+    const q = version === 5 ? (t: string) => `\`${t}\`` : (t: string) => `"${t}"`;
+    message = `Scripts must contain one declaration statement: ${q("indicator()")}, ${q("strategy()")} or ${q("library()")}. ` +
+      `Your script has ${lines.length}.` + (version === 6 ? "(CE10243)" : "");
+  }
+  const line = version === 6 && lines.length > 1 ? lines[1] : 1;
+  throw new Error(`Pine Script v${version} Error at @L${line}:C0: ${message}`);
+}
+
+/**
+ * `"""x"""` exists only in v6. Earlier lexers read it as the adjacent string literals `""` `"x"` `""`,
+ * and TradingView refuses a string literal that directly follows another: v5/v4 "Syntax error at input
+ * 'x'", v3 "syntax error at input '"x"'", v2 "no viable alternative at input '"x"'", v1 "Script could not
+ * be translated from: "x"""" (TradingView probes vprobe-drawings2-2026-12 ml_v1..ml_v5).
+ */
+function refuseAdjacentStrings(source: string, version: number): void {
+  let line = 1;
+  // The end of the literal opening at `from`, or -1 when it is not closed on its line (a wrapped
+  // string continues on an indented line): that is a lexer error the parser reports itself.
+  const literalEnd = (from: number): number => {
+    const q = source[from];
+    for (let j = from + 1; j < source.length; j++) {
+      const c = source[j];
+      if (c === "\\") { j++; continue; }
+      if (c === q) return j + 1;
+      if (c === "\n" && !/[ \t]/.test(source[j + 1] ?? "")) return -1;
+    }
+    return -1;
+  };
+  for (let i = 0; i < source.length;) {
+    const c = source[i];
+    if (c === "\n") { line++; i++; continue; }
+    if (c === "/" && source[i + 1] === "/") { while (i < source.length && source[i] !== "\n") i++; continue; }
+    if (c !== '"' && c !== "'") { i++; continue; }
+    const end = literalEnd(i);
+    if (end < 0) { while (i < source.length && source[i] !== "\n") i++; continue; }
+    line += (source.slice(i, end).match(/\n/g) ?? []).length;
+    if (source[end] !== c) { i = end; continue; }
+    const secondEnd = literalEnd(end);
+    if (secondEnd < 0) { i = end; continue; }
+    const second = source.slice(end, secondEnd);
+    const third = source[secondEnd] === c ? source.slice(secondEnd, Math.max(secondEnd, literalEnd(secondEnd))) : "";
+    const inner = second.slice(1, -1);
+    const message = version === 1 ? `Script could not be translated from: ${second}${third}`
+      : version === 2 ? `no viable alternative at input '${second}'`
+      : version === 3 ? `syntax error at input '${second}'`
+      : `Syntax error at input '${inner}'`;
+    throw new Error(`Pine Script v${version} Error at @L${line}:C0: ${message}`);
   }
 }
 
@@ -138,6 +220,7 @@ export function compileScript(source: string, opts: TranspileOptions = {}): Comp
   if (!pipeline) throw new UnimplementedVersionError(version);
 
   if (version >= 4) refuseReturnType(source, version);
+  if (version < 6) refuseAdjacentStrings(source, version);
 
   const { tree, errorCount, errors } = pipeline.parse(source);
   const noVersionLine = opts.version === undefined && !hasVersionLine(source);
@@ -145,14 +228,20 @@ export function compileScript(source: string, opts: TranspileOptions = {}): Comp
 
   if (errorCount > 0) {
     const error = new Error(`Pine Script v${version}: parsing failed with ${errorCount} error(s)`);
-    (error as any).errors = explainParseErrors(source, errors as ParserError[], { noVersionLine, parsesAsNewer });
+    (error as any).errors = explainParseErrors(source, errors as ParserError[], { noVersionLine, parsesAsNewer, version });
     (error as any).version = version;
     throw error;
   }
 
+  if (opts.editorRules) enforceOneDeclaration(tree, version);
+
   let js: string;
   try {
     js = pipeline.createVisitor(opts).visit(tree);
+    // v4's own text; v5 and v6 raise theirs in the visitor.
+    if (opts.editorRules && version === 4 && declarationName(tree) === "study" && !hasIndicatorOutput(tree)) {
+      throw new Error(`Pine Script v4 Error at @L1:C0: The script must have at least one output function call (e.g. plot, barcolor, etc.). Reason: AST is Empty`);
+    }
   } catch (e: any) {
     const more = typeof e?.message === "string" ? explainEndOfFile(source, e.message) : null;
     if (more) e.message = `${e.message} ${more}`;

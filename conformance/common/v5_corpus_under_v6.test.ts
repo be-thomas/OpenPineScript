@@ -47,10 +47,10 @@ const KNOWN_INCOMPATIBLE: Record<string, RegExp> = {
   "conformance/v5/parity/harness_trendlines.pine": /cannot use 'float' as a condition/,
   // A published user script (LuxAlgo), kept as written: `bool active = na`.
   // MG §"Boolean values cannot be na".
-  "conformance/v5/parity/harness_ict_silver_bullet.pine": /a 'bool' cannot be 'na'/,
+  "conformance/v5/parity/harness_ict_silver_bullet.pine": /Cannot assign a value of the "simple na" type to the "active" variable/,
   // `method getType(bool this) => na(this) ? …` — MG §"Boolean values cannot be
   // na". TradingView refuses this method under v6 (own probe, 2026-12-05).
-  "examples/v5/tradingview-docs/v5-language-methods-11.pine": /does not accept a 'bool'/,
+  "examples/v5/tradingview-docs/v5-language-methods-11.pine": /Cannot call "(na|nz|fixnan)" with argument .*bool" type was used/,
 };
 
 describe("the v5 corpus under v6", () => {
